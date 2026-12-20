@@ -1,32 +1,62 @@
-// Offscreen document — единственная задача: превратить байты в blob: URL.
-// MV3 service worker НЕ имеет URL.createObjectURL, а data: URL имеет лимит
-// (~немного МБ) — большие FLAC через него не качаются. Offscreen-документ это
-// обычный DOM-контекст, тут createObjectURL работает для файлов любого размера.
+// Offscreen document — создаёт blob: URL для скачивания файлов.
+// MV3 service worker не имеет URL.createObjectURL, а передача больших файлов
+// через data: URL в chrome.downloads.download грузит Browser Process и может
+// ронять Chrome по памяти.
+//
+// Байты приходят через client.postMessage с Transferable ArrayBuffer (без
+// копирования и без JSON-сериализации chrome.runtime.sendMessage).
 
 const blobUrls = new Map();  // id → url (чтобы потом revoke)
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.target !== 'offscreen') return;
+function makeBlobUrl(id, buffer, mime) {
+  const blob = new Blob([buffer], { type: mime || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  blobUrls.set(id, url);
+  return url;
+}
 
-  if (msg.action === 'makeBlobUrl') {
-    try {
-      // msg.bytes приходит как обычный массив/Uint8Array (структурированное
-      // клонирование). Собираем Blob и отдаём blob: URL.
-      const u8 = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
-      const blob = new Blob([u8], { type: msg.mime || 'application/octet-stream' });
-      const url = URL.createObjectURL(blob);
-      blobUrls.set(msg.id, url);
-      sendResponse({ ok: true, url });
-    } catch (e) {
-      sendResponse({ ok: false, error: e.message || String(e) });
+function revokeBlob(id) {
+  const url = blobUrls.get(id);
+  if (url) {
+    try { URL.revokeObjectURL(url); } catch {}
+    blobUrls.delete(id);
+  }
+}
+
+if (navigator.serviceWorker) {
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const msg = event.data;
+    const port = event.ports && event.ports[0];
+    if (!msg || msg.target !== 'offscreen') return;
+
+    if (msg.action === 'makeBlobUrl') {
+      try {
+        const url = makeBlobUrl(msg.id, msg.buffer, msg.mime);
+        if (port) port.postMessage({ ok: true, url });
+      } catch (e) {
+        if (port) port.postMessage({ ok: false, error: e.message || String(e) });
+      }
+      return;
     }
+
+    if (msg.action === 'revokeBlobUrl') {
+      revokeBlob(msg.id);
+      if (port) port.postMessage({ ok: true });
+    }
+  });
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || msg.target !== 'offscreen') return;
+
+  if (msg.action === 'revokeBlobUrl') {
+    revokeBlob(msg.id);
+    sendResponse({ ok: true });
     return true;
   }
 
-  if (msg.action === 'revokeBlobUrl') {
-    const url = blobUrls.get(msg.id);
-    if (url) { try { URL.revokeObjectURL(url); } catch {} blobUrls.delete(msg.id); }
-    sendResponse({ ok: true });
+  if (msg.action === 'getBlobCount') {
+    sendResponse({ count: blobUrls.size });
     return true;
   }
 });
