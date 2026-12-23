@@ -29,6 +29,11 @@
   transform: scale(0.95);
 }
 
+#ymd-fab.ymd-loading {
+  animation: ymd-pulse 1.2s ease-in-out infinite;
+  cursor: progress;
+}
+
 #ymd-fab.ymd-dragging {
   cursor: grabbing;
   opacity: 0.85;
@@ -75,6 +80,11 @@
   color: #f44336 !important;
 }
 
+/* Светлая тема сайта: белые и жёлтые значки на белом фоне не видны */
+.ym-light-theme .ymd-dl-btn { color: rgba(0, 0, 0, 0.5); }
+.ym-light-theme .ymd-dl-btn:hover { color: #7a5f00; background: rgba(255, 219, 77, 0.35); }
+.ym-light-theme .ymd-dl-btn.ymd-loading { color: #8a6d00; }
+
 /* === Кнопка "Скачать альбом/плейлист" === */
 .ymd-page-btn {
   display: inline-flex;
@@ -83,36 +93,47 @@
   padding: 8px 18px;
   border: 1px solid rgba(255, 219, 77, 0.35);
   border-radius: 20px;
-  background: rgba(255, 219, 77, 0.08);
+  background: #2b2718;
   color: #ffdb4d;
   cursor: pointer;
   font-size: 13px;
   font-weight: 600;
   font-family: inherit;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.2s ease;
   margin: 10px 0 0 12px;
 }
 
 .ymd-page-btn:hover {
-  background: rgba(255, 219, 77, 0.18);
+  background: #453d1e;
   border-color: #ffdb4d;
 }
 
-.ymd-page-btn.ymd-loading {
-  opacity: 0.6;
-  pointer-events: none;
+.ymd-page-btn.ymd-running svg {
+  animation: ymd-pulse 1.2s ease-in-out infinite;
 }
 
-.ymd-page-btn.ymd-success {
-  border-color: #4caf50;
-  color: #4caf50;
-  background: rgba(76, 175, 80, 0.1);
+/* Заголовок страницы не нашёлся — кнопка висит в углу, над уведомлением */
+.ymd-page-btn.ymd-floating {
+  position: fixed;
+  right: 20px;
+  bottom: 320px;
+  z-index: 999999;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
 }
+
+.ym-light-theme .ymd-page-btn {
+  color: #5c4700;
+  border-color: #b38f00;
+  background: #fff3c4;
+}
+
+.ym-light-theme .ymd-page-btn:hover { background: #ffe88a; }
 
 .ymd-page-btn.ymd-error {
-  border-color: #f44336;
-  color: #f44336;
-  background: rgba(244, 67, 54, 0.1);
+  border-color: #f44336 !important;
+  color: #f44336 !important;
 }
 
 /* === Уведомления === */
@@ -127,7 +148,21 @@
   font-size: 13px;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+  overflow-wrap: anywhere;
   animation: ymd-slide-in 0.3s ease;
+}
+
+.ymd-notif-btn {
+  display: block;
+  margin-top: 8px;
+  padding: 6px 14px;
+  border: none;
+  border-radius: 8px;
+  background: #ffdb4d;
+  color: #1a1a2e;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .ymd-notif-success {

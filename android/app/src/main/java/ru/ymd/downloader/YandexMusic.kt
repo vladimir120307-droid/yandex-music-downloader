@@ -85,11 +85,14 @@ object YandexMusic {
         val artists = names(t.optJSONArray("artists"))
         val albumTitle = album.optString("title", "")
         val yearRaw = album.optString("year", "")
+        // «Remix», «Live», «Radio Edit» — без них разные треки получали одно имя
+        val title = t.optString("title", "")
+        val version = t.optString("version", "")
 
         return Track(
             trackId = t.optString("id").ifBlank { t.optString("realId") },
             albumId = album.optString("id", defaultAlbumId),
-            title = t.optString("title", ""),
+            title = if (version.isBlank() || title.contains(version)) title else "$title ($version)",
             // У эпизодов подкастов artists пустой — подставляем название шоу
             artist = artists.ifBlank { albumTitle },
             album = albumTitle,
@@ -228,9 +231,13 @@ object YandexMusic {
         if (arr.length() == 0) throw Exception("Яндекс не вернул ссылки на скачивание")
 
         var best: JSONObject? = null
+        var firstFull: JSONObject? = null
         var bestBitrate = -1
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
+            // preview — 30-секундный отрывок. Раньше он сохранялся как полный трек.
+            if (item.optBoolean("preview")) continue
+            if (firstFull == null) firstFull = item
             if (item.optString("codec") != "mp3") continue
             val br = item.optInt("bitrateInKbps")
             if (br > bestBitrate) {
@@ -238,7 +245,9 @@ object YandexMusic {
                 best = item
             }
         }
-        val pick = best ?: arr.getJSONObject(0)
+        val pick = best ?: firstFull ?: throw Exception(
+            "Яндекс отдаёт этому аккаунту только 30-секундный отрывок. Скорее всего, нужна подписка Плюс."
+        )
         val direct = resolveDownloadInfoUrl(pick.optString("downloadInfoUrl"))
             ?: throw Exception("Не удалось получить прямую ссылку на аудио")
         return AudioSource(direct, pick.optString("codec", "mp3"), null)

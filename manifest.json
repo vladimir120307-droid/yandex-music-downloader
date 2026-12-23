@@ -1,16 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Music Downloader (Я.Музыка / Bandcamp / SoundCloud)",
-  "version": "3.14.3",
+  "version": "3.15.0",
   "description": "Скачивайте треки, альбомы и плейлисты с Яндекс Музыки, Bandcamp и SoundCloud — на странице или по ссылке из попапа.",
   "permissions": [
-    "activeTab",
     "downloads",
     "storage",
-    "scripting",
-    "tabs",
     "offscreen",
-    "webRequest"
+    "scripting"
   ],
   "host_permissions": [
     "*://music.yandex.ru/*",
@@ -18,6 +15,8 @@
     "*://music.yandex.kz/*",
     "*://music.yandex.by/*",
     "*://music.yandex.ua/*",
+    "*://music.yandex.uz/*",
+    "*://music.yandex.kg/*",
     "*://*.yandex.net/*",
     "*://yandex.net/*",
     "*://*.bandcamp.com/*",
@@ -26,7 +25,7 @@
     "*://soundcloud.com/*",
     "*://*.soundcloud.com/*",
     "*://*.sndcdn.com/*",
-    "*://api-v2.soundcloud.com/*"
+    "*://*.soundcloud.cloud/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -38,28 +37,12 @@
         "*://music.yandex.com/*",
         "*://music.yandex.kz/*",
         "*://music.yandex.by/*",
-        "*://music.yandex.ua/*"
+        "*://music.yandex.ua/*",
+        "*://music.yandex.uz/*",
+        "*://music.yandex.kg/*"
       ],
       "js": [
-        "inject/yam-fetch-hook.js"
-      ],
-      "run_at": "document_start",
-      "world": "MAIN"
-    },
-    {
-      "matches": [
-        "*://music.yandex.ru/*",
-        "*://music.yandex.com/*",
-        "*://music.yandex.kz/*",
-        "*://music.yandex.by/*",
-        "*://music.yandex.ua/*"
-      ],
-      "js": [
-        "lib/md5.js",
         "lib/core.js",
-        "lib/id3.js",
-        "lib/mp4cover.js",
-        "lib/flacremux.js",
         "services/yandex.js",
         "content.js"
       ],

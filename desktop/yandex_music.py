@@ -158,10 +158,14 @@ def _shape_track(t: dict, default_album: str = '') -> dict:
     album = (t.get('albums') or [{}])[0] if t.get('albums') else {}
     pos = album.get('trackPosition') or {}
     cover_uri = t.get('coverUri') or album.get('coverUri') or ''
+    # «Remix», «Live», «Radio Edit» — без них разные треки получали одно имя
+    title, version = t.get('title') or '', t.get('version') or ''
+    if version and version not in title:
+        title = f'{title} ({version})'
     return {
         'trackId': str(t.get('id') or t.get('realId') or ''),
         'albumId': str(album.get('id') or default_album or ''),
-        'title': t.get('title') or '',
+        'title': title,
         # У подкаст-эпизодов artists пустой — подставляем название шоу
         'artist': (', '.join(a.get('name', '') for a in (t.get('artists') or []) if a.get('name'))
                    or album.get('title', '')),
@@ -522,6 +526,11 @@ def _resolve_audio_url(track: dict, token: str, quality: str = 'auto') -> Option
     dl_info = _api_get(f"/tracks/{track['trackId']}/download-info", token)
     if not isinstance(dl_info, list) or not dl_info:
         return None
+    # preview — 30-секундный отрывок. Раньше он сохранялся как полный трек.
+    dl_info = [i for i in dl_info if not i.get('preview')]
+    if not dl_info:
+        raise RuntimeError('Яндекс отдаёт этому аккаунту только 30-секундный отрывок. '
+                           'Скорее всего, нужна подписка Плюс.')
     print(f"[YM] V1 download-info: " +
           ', '.join(f"{i.get('codec')}/{i.get('bitrateInKbps')}kbps" for i in dl_info) +
           f' · requested: {quality}')

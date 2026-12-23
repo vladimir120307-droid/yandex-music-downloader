@@ -46,7 +46,7 @@
 
     <div class="paste-section">
       <div class="paste-label">Скачать по ссылке</div>
-      <input type="text" id="url-input" placeholder="вставьте ссылку (трек / альбом / плейлист)" autocomplete="off" spellcheck="false">
+      <input type="text" id="url-input" placeholder="трек, альбом, плейлист или исполнитель" autocomplete="off" spellcheck="false">
       <div id="url-hint" class="url-hint"></div>
       <button id="paste-btn" class="paste-btn">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px;vertical-align:-2px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Скачать
@@ -55,7 +55,11 @@
 
     <div id="paste-progress" class="paste-progress" style="display: none;">
       <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
-      <div id="progress-text" class="progress-text">—</div>
+      <div class="progress-row">
+        <div id="progress-text" class="progress-text">—</div>
+        <button id="stop-btn" class="stop-btn">Стоп</button>
+      </div>
+      <div class="progress-hint">Это окно можно закрыть, скачивание продолжится.</div>
     </div>
 
     <div class="setting-row quality-row">
@@ -64,8 +68,8 @@
         Качество <span class="muted">(Я.Музыка)</span>
       </label>
       <select id="quality-select" class="quality-select">
-        <option value="auto">Авто — FLAC если есть, иначе MP3 320</option>
-        <option value="flac">FLAC (lossless, нужен Я.Плюс)</option>
+        <option value="auto">Авто: FLAC или MP3</option>
+        <option value="flac">Только FLAC</option>
         <option value="mp3-320">MP3 320 kbps</option>
       </select>
     </div>
@@ -89,9 +93,10 @@
     <details class="quality-help">
       <summary>что выбрать?</summary>
       <div class="quality-help-body">
-        <p><b>Авто</b> — FLAC если Плюс + у трека есть lossless, иначе MP3 320. Рекомендую.</p>
+        <p><b>Авто</b> — FLAC, если он есть у трека, иначе MP3 320. Подходит большинству.</p>
         <p><b>FLAC</b> — lossless (CD-качество 16/44.1) с обложкой и тегами.</p>
-        <p><b>MP3 320</b> — ~10 МБ. Работает у всех (даже без Плюса).</p>
+        <p><b>MP3 320</b> — около 10 МБ на трек.</p>
+        <p>Без подписки <b>Плюс</b> Яндекс может отдавать только 30-секундные отрывки, их расширение не сохраняет.</p>
         <p style="margin-top:8px;">
           <b>FLAC → нативный .flac</b> (галка вкл): расширение переупаковывает FLAC-в-MP4 в настоящий <code>.flac</code> прямо в браузере — без потери качества (аудио бит-в-бит то же). Открывается в спектрографах и FLAC-тулзах.
         </p>
@@ -102,34 +107,36 @@
     </details>
 
     <div class="setting-row">
+      <label class="toggle-label" for="batch-folders-toggle">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="10" y1="6" x2="21" y2="6"/><line x1="10" y1="12" x2="21" y2="12"/><line x1="10" y1="18" x2="21" y2="18"/><path d="M4 6h1v4M4 10h2M4 14h2l-2 4h2"/></svg>
+        Альбомы в папку, с номерами
+      </label>
+      <input type="checkbox" id="batch-folders-toggle" class="toggle-check">
+    </div>
+
+    <div class="setting-row">
       <label class="toggle-label" for="save-as-toggle">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        Выбирать папку
+        Спрашивать, куда сохранить
       </label>
       <input type="checkbox" id="save-as-toggle" class="toggle-check">
     </div>
 
     <details class="token-section" id="token-section">
       <summary>
-        <span id="token-status" class="token-status">⚠ Токен Я.Музыки не установлен</span>
+        <span id="token-status" class="token-status">⚠ Нет доступа к Яндекс Музыке</span>
       </summary>
       <div class="token-body">
         <p class="token-hint">
-          <b>⚠ Сначала <a href="https://music.yandex.ru" target="_blank" style="color:#ffdb4d">залогинься на music.yandex.ru</a></b> —
-          без аккаунта Яндекс не отдаёт треки.
+          Нажмите кнопку, войдите в свой аккаунт Яндекса и нажмите <b>«Разрешить»</b>.
+          Дальше всё произойдёт само: на значке расширения появится ✓. Делается один раз.
         </p>
-        <p class="token-hint">
-          С мая 2026 Я.Музыка снесла старый веб-API. Нужен <b>OAuth-токен</b>.
-          Если залогинен на music.yandex.ru — расширение поймает токен сам когда ты откроешь
-          любой трек/альбом. Не получилось — вставь вручную:
-        </p>
-        <button id="get-token-btn" class="token-link-btn">Открыть страницу для получения токена</button>
+        <button id="get-token-btn" class="token-link-btn">Получить доступ</button>
         <p class="token-hint-small">
-          После клика откроется страница Яндекса. Залогинься, нажми «Разрешить».
-          После редиректа расширение <b>сам поймает токен</b> из URL — увидишь зелёную галку ✓ на иконке.
-          Если не поймало — вставь токен или полный URL ниже:
+          Галочка не появилась? Скопируйте адрес страницы, которая открылась после «Разрешить»,
+          и вставьте сюда целиком:
         </p>
-        <input type="text" id="token-input" placeholder="токен ИЛИ полный URL с #access_token=..." autocomplete="off" spellcheck="false">
+        <input type="text" id="token-input" placeholder="адрес страницы или сам токен" autocomplete="off" spellcheck="false">
         <div class="token-actions">
           <button id="token-save-btn" class="token-save-btn">Сохранить</button>
           <button id="token-clear-btn" class="token-clear-btn">Очистить</button>
@@ -140,6 +147,7 @@
     <div class="footer"><span id="footer-version"></span> · Я.Музыка · Bandcamp · SoundCloud · <a href="https://github.com/vladimir120307-droid/yandex-music-downloader" target="_blank" rel="noopener">⭐ GitHub</a></div>
   </div>
 
+  <script src="lib/core.js"></script>
   <script src="lib/update.js"></script>
   <script src="popup.js"></script>
 </body>

@@ -1,19 +1,20 @@
-// Music Downloader — Popup v3.0
+// Music Downloader — попап
 
 document.addEventListener('DOMContentLoaded', () => {
+  const { utils, OAUTH_URL } = globalThis.YMD;
   const noTrackEl = document.getElementById('no-track');
   const trackInfoEl = document.getElementById('current-track');
   const titleEl = document.getElementById('track-title');
   const artistEl = document.getElementById('track-artist');
   const downloadBtn = document.getElementById('download-btn');
   const statusEl = document.getElementById('status');
-  const saveAsToggle = document.getElementById('save-as-toggle');
   const urlInput = document.getElementById('url-input');
   const urlHint = document.getElementById('url-hint');
   const pasteBtn = document.getElementById('paste-btn');
   const pasteProgress = document.getElementById('paste-progress');
   const progressFill = document.getElementById('progress-fill');
   const progressText = document.getElementById('progress-text');
+  const stopBtn = document.getElementById('stop-btn');
 
   // Версия и уведомление о новой
   const update = globalThis.YMD.update;
@@ -30,52 +31,31 @@ document.addEventListener('DOMContentLoaded', () => {
     update.dismiss();
   });
 
-  // ═══ Save As toggle ═══
-  chrome.storage.local.get('saveAs', (data) => { saveAsToggle.checked = !!data.saveAs; });
-  saveAsToggle.addEventListener('change', () => {
-    chrome.storage.local.set({ saveAs: saveAsToggle.checked });
-  });
+  // ═══ Настройки ═══
+  function bindToggle(id, key, byDefault) {
+    const el = document.getElementById(id);
+    chrome.storage.local.get(key, (d) => { el.checked = d[key] ?? byDefault; });
+    el.addEventListener('change', () => chrome.storage.local.set({ [key]: el.checked }));
+  }
+  bindToggle('save-as-toggle', 'saveAs', false);
+  bindToggle('batch-folders-toggle', 'batchFolders', true);
+  bindToggle('flac-native-toggle', 'yamFlacNative', true);
+  bindToggle('lyrics-toggle', 'yamLyrics', false);
 
-  // ═══ Quality selector ═══
   const qualitySelect = document.getElementById('quality-select');
-  chrome.storage.local.get('yamQuality', (data) => {
-    qualitySelect.value = (data && data.yamQuality) || 'auto';
-  });
-  qualitySelect.addEventListener('change', () => {
-    chrome.storage.local.set({ yamQuality: qualitySelect.value });
-  });
+  chrome.storage.local.get('yamQuality', (d) => { qualitySelect.value = d.yamQuality || 'auto'; });
+  qualitySelect.addEventListener('change', () => chrome.storage.local.set({ yamQuality: qualitySelect.value }));
 
-  // ═══ FLAC native (.flac) toggle ═══
-  const flacNativeToggle = document.getElementById('flac-native-toggle');
-  if (flacNativeToggle) {
-    chrome.storage.local.get('yamFlacNative', (data) => {
-      // default true (нативный .flac)
-      flacNativeToggle.checked = (data && data.yamFlacNative !== false);
-    });
-    flacNativeToggle.addEventListener('change', () => {
-      chrome.storage.local.set({ yamFlacNative: flacNativeToggle.checked });
-    });
-  }
-
-  // ═══ Lyrics toggle ═══
-  const lyricsToggle = document.getElementById('lyrics-toggle');
-  if (lyricsToggle) {
-    chrome.storage.local.get('yamLyrics', (data) => {
-      lyricsToggle.checked = !!(data && data.yamLyrics);  // default off
-    });
-    lyricsToggle.addEventListener('change', () => {
-      chrome.storage.local.set({ yamLyrics: lyricsToggle.checked });
-    });
-  }
-
-  // ═══ Current track (Yandex only, via content script) ═══
+  // ═══ Трек, который играет на странице Яндекс Музыки ═══
   chrome.runtime.sendMessage({ action: 'getCurrentTrack' }, (resp) => {
-    if (chrome.runtime.lastError) return;
-    if (resp?.success && resp.trackId) {
+    if (chrome.runtime.lastError || !resp) return;
+    if (resp.success && resp.trackId) {
       noTrackEl.style.display = 'none';
       trackInfoEl.style.display = 'flex';
       titleEl.textContent = resp.title || 'Трек #' + resp.trackId;
       artistEl.textContent = resp.artist || '—';
+    } else if (resp.code === 'reload') {
+      noTrackEl.textContent = resp.error;
     }
   });
 
@@ -84,13 +64,12 @@ document.addEventListener('DOMContentLoaded', () => {
     statusEl.style.display = 'none';
     chrome.runtime.sendMessage({ action: 'dlCurrentTrack' }, (resp) => {
       downloadBtn.classList.remove('loading');
-      if (chrome.runtime.lastError) { showStatus('Перезагрузите страницу (F5)', 'error'); return; }
       if (resp?.success) showStatus('✓ ' + (resp.filename || 'Скачивание начато'), 'success');
-      else showDownloadError(resp?.error);
+      else showError(resp);
     });
   });
 
-  // ═══ Paste URL flow ═══
+  // ═══ Скачивание по ссылке ═══
   let detectTimeout = null;
   urlInput.addEventListener('input', () => {
     clearTimeout(detectTimeout);
@@ -98,13 +77,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!url) { urlHint.textContent = ''; urlHint.className = 'url-hint'; return; }
     detectTimeout = setTimeout(() => {
       chrome.runtime.sendMessage({ action: 'detectUrl', url }, (resp) => {
-        if (resp?.success) {
-          urlHint.textContent = `${resp.displayName} · ${typeLabel(resp.type)}`;
-          urlHint.className = 'url-hint ok';
-        } else {
-          urlHint.textContent = 'Сервис не распознан';
-          urlHint.className = 'url-hint warn';
-        }
+        urlHint.textContent = resp?.success ? `${resp.displayName} · ${typeLabel(resp.type)}` : (resp?.error || '');
+        urlHint.className = 'url-hint ' + (resp?.success ? 'ok' : 'warn');
       });
     }, 200);
   });
@@ -117,42 +91,47 @@ document.addEventListener('DOMContentLoaded', () => {
     const url = urlInput.value.trim();
     if (!url) { showStatus('Вставьте ссылку', 'error'); return; }
     statusEl.style.display = 'none';
-    pasteBtn.disabled = true;
-    pasteBtn.textContent = 'Скачиваю…';
-    pasteProgress.style.display = 'block';
-    progressFill.style.width = '0%';
-    progressText.textContent = 'Получаю треки…';
-    chrome.runtime.sendMessage({ action: 'pasteDownload', url }, (resp) => {
-      pasteBtn.disabled = false;
-      pasteBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right:6px;vertical-align:-2px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Скачать';
-      if (chrome.runtime.lastError) { showStatus('Ошибка: ' + chrome.runtime.lastError.message, 'error'); return; }
-      if (resp?.success && resp.downloaded === resp.total) showStatus(`✓ Скачано ${resp.downloaded}/${resp.total}`, 'success');
-      else if (resp?.success) showDownloadError(`Скачано ${resp.downloaded}/${resp.total}. Остальные не получились: ${resp.error}`);
-      else showDownloadError(resp?.error);
+    chrome.runtime.sendMessage({ action: 'startJob', url }, (resp) => {
+      if (resp?.started) renderJob(resp.job);
+      else showError(resp);
     });
   });
 
-  // Progress messages from background
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.action !== 'pasteProgress') return;
-    if (msg.status === 'starting') {
-      progressText.textContent = `${msg.service} · загружаю…`;
-      progressFill.style.width = '5%';
-    } else if (msg.status === 'progress') {
-      const pct = Math.round((msg.current / msg.total) * 100);
-      progressFill.style.width = pct + '%';
-      progressText.textContent = `${msg.current}/${msg.total} · ${msg.title || ''}`.slice(0, 80);
-    } else if (msg.status === 'done') {
-      progressFill.style.width = '100%';
-      progressText.textContent = `Готово: ${msg.downloaded}/${msg.total}`;
-    } else if (msg.status === 'error') {
-      progressText.textContent = msg.message || 'Ошибка';
-    }
+  stopBtn.addEventListener('click', () => {
+    stopBtn.disabled = true;
+    chrome.runtime.sendMessage({ action: 'stopJob' });
   });
 
-  // ═══ Yandex Music token ═══
-  const OAUTH_CLIENT_ID = '23cabbbdc6cd418abb4b39c32c41195d';
-  const OAUTH_URL = `https://oauth.yandex.ru/authorize?response_type=token&client_id=${OAUTH_CLIENT_ID}`;
+  // Скачивание живёт в background. Попап только показывает его состояние —
+  // в том числе если его закрывали и открыли снова.
+  function renderJob(job) {
+    if (!job?.status) return;
+    const active = utils.isJobActive(job);
+    pasteProgress.style.display = active ? 'block' : 'none';
+    pasteBtn.disabled = active;
+    if (active) {
+      const percent = job.total ? Math.round(job.downloaded / job.total * 100) : 0;
+      progressFill.style.width = Math.max(percent, 3) + '%';
+      progressText.textContent = job.total ? `${job.current}/${job.total} · ${job.title || ''}` : job.title;
+      progressText.title = job.label;
+      return;
+    }
+    stopBtn.disabled = false;
+    if (job.seen) return;
+    const { text, type, report } = utils.jobSummary(job);
+    if (type === 'error') showError({ error: text, code: job.code }, report);
+    else showStatus(text, type);
+    chrome.runtime.sendMessage({ action: 'jobSeen' });
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg.action === 'ymdJob') renderJob(msg.job);
+  });
+  chrome.runtime.sendMessage({ action: 'getJob' }, (job) => {
+    if (!chrome.runtime.lastError) renderJob(job);
+  });
+
+  // ═══ Доступ к Яндекс Музыке ═══
   const tokenStatus = document.getElementById('token-status');
   const tokenInput = document.getElementById('token-input');
   const tokenSaveBtn = document.getElementById('token-save-btn');
@@ -161,26 +140,23 @@ document.addEventListener('DOMContentLoaded', () => {
   const getTokenBtn = document.getElementById('get-token-btn');
 
   function refreshTokenStatus() {
-    chrome.storage.local.get(['yamToken', 'yamTokenSource'], (d) => {
-      if (d?.yamToken) {
-        const src = d.yamTokenSource ? ` (${d.yamTokenSource.slice(0, 30)})` : '';
-        tokenStatus.textContent = '✓ Токен Я.Музыки установлен' + src;
-        tokenStatus.className = 'token-status ok';
-      } else {
-        tokenStatus.textContent = '⚠ Токен Я.Музыки не установлен';
-        tokenStatus.className = 'token-status warn';
-        // Раскрыть секцию автоматически если токена нет
-        tokenSection.open = true;
-      }
+    chrome.storage.local.get(['yamToken', 'yamTokenBad'], (d) => {
+      const expired = !!d.yamToken && d.yamToken === d.yamTokenBad;
+      const ok = !!d.yamToken && !expired;
+      tokenStatus.textContent = ok ? '✓ Доступ к Яндекс Музыке есть'
+        : expired ? '⚠ Доступ к Яндекс Музыке истёк' : '⚠ Нет доступа к Яндекс Музыке';
+      tokenStatus.className = 'token-status ' + (ok ? 'ok' : 'warn');
+      if (!ok) tokenSection.open = true;
     });
   }
   refreshTokenStatus();
-
-  getTokenBtn?.addEventListener('click', () => {
-    chrome.tabs.create({ url: OAUTH_URL });
+  chrome.storage.onChanged.addListener((changes) => {
+    if (changes.yamToken || changes.yamTokenBad) refreshTokenStatus();
   });
 
-  tokenSaveBtn?.addEventListener('click', () => {
+  getTokenBtn.addEventListener('click', () => chrome.tabs.create({ url: OAUTH_URL }));
+
+  tokenSaveBtn.addEventListener('click', () => {
     let raw = (tokenInput.value || '').trim();
     if (!raw) { showStatus('Токен пустой', 'error'); return; }
     // Принимаем полный URL — вытащим access_token из него
@@ -197,7 +173,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
-  tokenClearBtn?.addEventListener('click', () => {
+  tokenClearBtn.addEventListener('click', () => {
     chrome.storage.local.remove(['yamToken', 'yamTokenSource', 'yamTokenAt'], () => {
       refreshTokenStatus();
       showStatus('Токен удалён', 'info');
@@ -210,6 +186,8 @@ document.addEventListener('DOMContentLoaded', () => {
       case 'album': return 'альбом';
       case 'playlist': return 'плейлист';
       case 'discography': return 'дискография';
+      case 'artist': return 'все треки исполнителя';
+      case 'chart': return 'чарт';
       default: return type;
     }
   }
@@ -222,9 +200,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Проверить API Яндекса с серверов GitHub нельзя (зарубежным IP он отвечает 451),
   // поэтому о поломках узнаём от людей: форма открывается уже заполненной.
-  function showDownloadError(error) {
-    const message = error || 'Ошибка скачивания';
+  // Если дело не в поломке (истёк доступ, нет сети), её не предлагаем.
+  function showError(resp, report = !utils.USER_CODES.has(resp?.code)) {
+    const message = resp?.error || 'Ошибка скачивания';
     showStatus(message, 'error');
+    if (resp?.code === 'token' || resp?.code === 'auth') tokenSection.open = true;
+    if (!report) return;
     const params = new URLSearchParams({
       template: 'bug_report.yml',
       where: 'Расширение (браузер)',
