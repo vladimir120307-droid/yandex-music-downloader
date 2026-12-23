@@ -60,6 +60,7 @@ body {
 .status {
   margin-top: 10px; padding: 8px 12px;
   border-radius: 8px; font-size: 12px; text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .status.success { background: rgba(76, 175, 80, 0.1); color: #4caf50; border: 1px solid rgba(76, 175, 80, 0.2); }
@@ -153,7 +154,26 @@ body {
   transition: width 0.3s ease;
 }
 
+.progress-row { display: flex; align-items: center; gap: 8px; }
+.progress-hint { margin-top: 4px; font-size: 10px; color: rgba(255, 255, 255, 0.35); }
+
+.stop-btn {
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border: 1px solid rgba(255, 219, 77, 0.4);
+  border-radius: 6px;
+  background: none;
+  color: #ffdb4d;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.stop-btn:hover { background: rgba(255, 219, 77, 0.12); }
+.stop-btn:disabled { opacity: 0.5; cursor: progress; }
+
 .progress-text {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   color: rgba(255, 219, 77, 0.85);
   white-space: nowrap;
@@ -192,10 +212,11 @@ body {
 .toggle-check:checked::before { left: 18px; background: #ffdb4d; }
 
 .quality-row { gap: 8px; }
+.quality-row .toggle-label { flex-shrink: 0; }
 .muted { color: rgba(255,255,255,0.3); font-weight: 400; }
 
 .quality-select {
-  max-width: 165px;
+  min-width: 0;
   text-overflow: ellipsis;
   appearance: none; -webkit-appearance: none;
   background: rgba(0, 0, 0, 0.3);
@@ -210,7 +231,6 @@ body {
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' stroke='%23888' stroke-width='1.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>");
   background-repeat: no-repeat;
   background-position: right 7px center;
-  max-width: 200px;
 }
 .quality-select:focus { border-color: rgba(255, 219, 77, 0.4); }
 .quality-select option { background: #1a1a2e; color: #fff; }

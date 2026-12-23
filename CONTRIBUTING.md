@@ -20,9 +20,9 @@
 
 ## Тесты
 
-`node tests/e2e.mjs` загружает расширение в настоящий Chrome и проверяет сохранение файлов, уведомление о новой версии и запросы к API Яндекс.Музыки. Нужны Node.js 22+ и Chrome (если он лежит в нестандартном месте, путь указывается в `CHROME_BIN`).
+`node tests/e2e.mjs` загружает расширение в настоящий Chrome и проверяет сохранение файлов, скачивание альбомов, кнопки на странице и попап, а также живые Яндекс Музыку, SoundCloud и Bandcamp. Нужны Node.js 22+ и Chrome (если он лежит в нестандартном месте, путь указывается в `CHROME_BIN`). Один тест: `node tests/e2e.mjs ci токен` — запустятся те, в названии которых есть это слово.
 
-Запросы к Яндексу проходят только с российского IP: зарубежным он отвечает 451. Поэтому в GitHub Actions работает `node tests/e2e.mjs ci` (без них), а перед релизом стоит запустить локально `node tests/e2e.mjs` и `python tests/api_check.py`.
+Запросы к Яндексу проходят только с российского IP: зарубежным он отвечает 451. Поэтому в GitHub Actions работает `node tests/e2e.mjs ci` (с подменёнными ответами сервисов), а перед релизом стоит запустить локально `node tests/e2e.mjs` и `python tests/api_check.py`.
 
 ## Как выпускается релиз
 
@@ -40,13 +40,13 @@ globalThis.YMD.registry.register({
   displayName: 'TUT',
   domains: ['tut.com'],
   parseUrl(url) { /* return {type, ...} or null */ },
-  async listTracks(parsed) { /* return [track] */ },
-  async getAudioUrl(track, ctx) { /* return mp3 URL */ },
+  async listTracks(parsed, { signal, onProgress }) { /* return [track], для альбома ещё tracks.collection = {type, title, artist} */ },
+  async getAudioUrl(track) { /* return { url, codec } */ },
   getFilename(track) { /* return 'name.mp3' */ },
 });
 ```
 
-Пропиши `services/тут.js` в `manifest.json` (в `content_scripts.js` и в `importScripts` `background.js`), плюс домен в `host_permissions`.
+Пропиши `services/тут.js` в `importScripts` в `background.js` и домен в `host_permissions` в `manifest.json`. Запросы делай через `YMD.utils.fetchRetry`, а понятные человеку ошибки бросай через `YMD.utils.fail(code, текст)`: коды описаны в `lib/core.js`.
 
 ### В десктопе
 

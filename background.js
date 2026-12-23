@@ -1,5 +1,6 @@
-// Yandex Music Downloader — Background Service Worker v3.0
-// Cross-service download coordinator
+// Music Downloader — Background Service Worker.
+// Всё скачивание идёт здесь, и со страницы, и по ссылке из попапа: вкладку и
+// попап можно закрыть, альбом докачается.
 
 importScripts(
   'lib/md5.js',
@@ -13,771 +14,741 @@ importScripts(
   'lib/update.js',
 );
 
-// Раз в сутки смотрим, не вышла ли новая версия (сам браузер её не поставит)
-globalThis.YMD.update.check().catch(() => {});
+const { fail, sleep, STOP_CODES, RETRY_CODES, isJobActive, jobSummary } = globalThis.YMD.utils;
 
-// ═══════════════════════════════════════
-// YANDEX AUDIO CAPTURE (webRequest)
-// ═══════════════════════════════════════
+// Адреса Яндекс Музыки — те же, на которых работают кнопки
+const YANDEX_PAGES = chrome.runtime.getManifest().content_scripts[0].matches;
 
-const capturedAudio = {};
-
-const AUDIO_PATTERNS = ['/get-mp3/', '/get-music-mp3/', '/rmusic/', '/music/'];
-const AUDIO_TYPES = ['media', 'xmlhttprequest', 'other'];
-
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => {
-    const url = details.url;
-    const isAudio = AUDIO_PATTERNS.some(p => url.includes(p)) ||
-      url.match(/\.(mp3|aac|m4a|opus|ogg)(\?|$)/i) ||
-      ((url.includes('storage.mds.yandex.net') || url.includes('storage.yandex.net')) && AUDIO_TYPES.includes(details.type));
-    if (!isAudio) return;
-    const tabId = details.tabId;
-    if (tabId < 0) return;
-    if (!capturedAudio[tabId]) capturedAudio[tabId] = [];
-    capturedAudio[tabId].unshift({ url, timestamp: Date.now() });
-    if (capturedAudio[tabId].length > 20) capturedAudio[tabId] = capturedAudio[tabId].slice(0, 20);
-  },
-  {
-    urls: [
-      '*://*.storage.mds.yandex.net/*',
-      '*://storage.mds.yandex.net/*',
-      '*://*.strm.yandex.net/*',
-      '*://*.storage.yandex.net/*',
-      '*://storage.yandex.net/*',
-    ],
-    types: ['media', 'xmlhttprequest', 'other'],
+// После установки кнопки должны появиться и в уже открытых вкладках. При
+// обновлении с версий до 3.15 в них ещё работает старый скрипт, он мешал бы
+// новому — там попап подскажет обновить страницу.
+chrome.runtime.onInstalled.addListener(async ({ reason, previousVersion }) => {
+  const [major, minor] = String(previousVersion || '0.0').split('.').map(Number);
+  const oldScriptLeaves = major > 3 || (major === 3 && minor >= 15);
+  if (reason !== 'install' && !(reason === 'update' && oldScriptLeaves)) return;
+  const { js, css } = chrome.runtime.getManifest().content_scripts[0];
+  for (const tab of await chrome.tabs.query({ url: YANDEX_PAGES })) {
+    const target = { tabId: tab.id };
+    try {
+      await chrome.scripting.insertCSS({ target, files: css });
+      await chrome.scripting.executeScript({ target, files: js });
+    } catch (e) { console.warn('[YMD] вкладка не подключена:', e.message); }
   }
-);
-
-chrome.tabs.onRemoved.addListener((tabId) => { delete capturedAudio[tabId]; });
-
-// ═══════════════════════════════════════
-// YANDEX MUSIC TOKEN — AUTO-CAPTURE FROM OAuth REDIRECT
-// ═══════════════════════════════════════
-// Когда юзер делает OAuth-флоу (через кнопку «Получить токен» в попапе),
-// после авторизации браузер редиректит на URL вида
-// <callback>#access_token=XXX&token_type=bearer&expires_in=...
-// Часто эта страница быстро редиректит дальше и юзер не успевает скопировать.
-// Этот listener ловит URL ЛЮБОЙ вкладки в момент когда там появляется
-// access_token в hash/query, и сохраняет токен автоматически.
-
-const TOKEN_RE = /[#&?]access_token=([A-Za-z0-9_.\-]+)/;
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const url = changeInfo.url || (tab && tab.url) || '';
-  if (!url) return;
-  const m = url.match(TOKEN_RE);
-  if (!m) return;
-  const token = m[1];
-  if (!token || token.length < 20) return;
-
-  chrome.storage.local.get(['yamToken'], (cur) => {
-    if (cur && cur.yamToken === token) return; // already saved
-    chrome.storage.local.set({
-      yamToken: token,
-      yamTokenSource: 'oauth-redirect',
-      yamTokenAt: Date.now(),
-    }, () => {
-      // Бейдж на иконке расширения
-      try {
-        chrome.action.setBadgeText({ text: '✓' });
-        chrome.action.setBadgeBackgroundColor({ color: '#4caf50' });
-        setTimeout(() => {
-          try { chrome.action.setBadgeText({ text: '' }); } catch {}
-          globalThis.YMD.update.refreshBadge().catch(() => {});
-        }, 6000);
-      } catch {}
-      console.log('[YMD] auto-captured Yandex Music token from OAuth redirect');
-    });
-  });
 });
 
 // ═══════════════════════════════════════
-// DOWNLOAD HELPERS
+// ТОКЕН ЯНДЕКС МУЗЫКИ
+// ═══════════════════════════════════════
+// После «Разрешить» Яндекс возвращает человека на music.yandex.ru/#access_token=…
+// Смотрим только домены Яндекс Музыки: такой же параметр бывает в адресах
+// других сайтов, и чужой токен затирал настоящий.
+
+const TOKEN_RE = /[#&?]access_token=([A-Za-z0-9_.\-]{20,})/;
+
+chrome.tabs.onUpdated.addListener(async (tabId, { url }) => {
+  // Именно новый адрес вкладки: в открытой странице старый токен остаётся в
+  // адресе и иначе возвращался бы поверх нового.
+  const token = url && url.match(TOKEN_RE)?.[1];
+  if (!token || !/^music\.yandex\.[a-z]+$/.test(new URL(url).hostname)) return;
+  const { yamToken } = await chrome.storage.local.get('yamToken');
+  if (yamToken === token) return;
+  await chrome.storage.local.set({ yamToken: token, yamTokenSource: 'oauth-redirect', yamTokenAt: Date.now() });
+  setBadge('✓', '#4caf50');
+  setTimeout(showJobBadge, 6000);
+});
+
+// ═══════════════════════════════════════
+// СЛУЖЕБНОЕ
 // ═══════════════════════════════════════
 
-function chromeDownload(url, filename, saveAs) {
-  return startDownload(url, filename, saveAs)
-    .then(downloadId => ({ success: true, downloadId }))
-    .catch(e => ({ success: false, error: e.message }));
-}
+// Chrome останавливает service worker через 30 секунд без событий, и сетевой
+// запрос событием не считается: закрыл попап — и альбом молча обрывался на
+// первом же долгом треке. Пока идёт скачивание, раз в 20 секунд трогаем API.
+let busyCount = 0;
+let keepAliveTimer = null;
 
-// ═══ ИМЯ ФАЙЛА ═══
-// Слушатель onDeterminingFilename — страховка для сборок вроде Я.Браузера,
-// которые игнорируют filename у data:/blob: загрузок (issue #47).
-//
-// Важно: свои загрузки он обязан называть ЯВНО. data: URL стартует мгновенно,
-// и Chrome начинает выбирать имя раньше, чем к нему доходит filename из
-// chrome.downloads.download. Если в этот момент ответить suggest() без имени,
-// Chrome сохраняет файл как «Без названия» (обсуждение #12).
-const expectedNames = new Map();  // url -> filename
-
-function rememberName(url, name) {
-  if (!url || !name) return;
-  expectedNames.set(url, name);
-  // Для data: URL (если он вообще используется) не держим огромную строку вечно
-  if (url.startsWith('data:')) {
-    setTimeout(() => expectedNames.delete(url), 60 * 1000);
+async function withKeepAlive(fn) {
+  if (busyCount++ === 0) keepAliveTimer = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
+  try {
+    return await fn();
+  } finally {
+    if (--busyCount === 0) clearInterval(keepAliveTimer);
   }
-  // Если событие так и не пришло (загрузка отклонена), не копим записи вечно
-  while (expectedNames.size > 30) expectedNames.delete(expectedNames.keys().next().value);
 }
+
+function setBadge(text, color) {
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+  chrome.action.setBadgeTextColor?.({ color: color === '#ffdb4d' ? '#0d0d1a' : '#ffffff' });
+}
+
+function resetBadge() {
+  chrome.action.setBadgeText({ text: '' });
+  globalThis.YMD.update.refreshBadge().catch(() => {});
+}
+
+// ═══════════════════════════════════════
+// ЗАГРУЗКИ БРАУЗЕРА
+// ═══════════════════════════════════════
+
+// Слушатель onDeterminingFilename обязан называть свои загрузки ЯВНО. Chrome
+// начинает выбирать имя раньше, чем к нему доходит filename из
+// chrome.downloads.download, и без этого сохраняет «Без названия»
+// (обсуждение #12), а Я.Браузер — «Загруженное» (issue #47).
+const expectedNames = new Map();  // url → filename
 
 function takeExpectedName(url) {
-  if (!url || !expectedNames.has(url)) return '';
-  const name = expectedNames.get(url);
+  const name = expectedNames.get(url) || '';
   expectedNames.delete(url);
   return name;
 }
 
-// Все загрузки расширения идут через эту функцию — иначе слушатель ниже
-// не узнает их имя.
-function startDownload(url, filename, saveAs) {
-  rememberName(url, filename);
-  return new Promise((resolve, reject) => {
-    chrome.downloads.download({ url, filename, saveAs: !!saveAs }, (downloadId) => {
-      if (chrome.runtime.lastError) {
-        expectedNames.delete(url);
-        reject(new Error(chrome.runtime.lastError.message));
-      } else resolve(downloadId);
-    });
-  });
-}
+chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+  // Чужие загрузки не трогаем. byExtensionId может быть ещё не заполнен
+  // (та же гонка), поэтому свои узнаём по URL.
+  if (item.byExtensionId && item.byExtensionId !== chrome.runtime.id) { suggest(); return; }
+  const name = takeExpectedName(item.url) || takeExpectedName(item.finalUrl);
+  if (name) suggest({ filename: name });
+  else suggest();
+});
 
-try {
-  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    // Чужие загрузки не трогаем. byExtensionId может быть ещё не заполнен
-    // (та же гонка), поэтому свои узнаём по URL.
-    if (item.byExtensionId && item.byExtensionId !== chrome.runtime.id) { suggest(); return; }
-    const name = takeExpectedName(item.url) || takeExpectedName(item.finalUrl);
-    if (name) suggest({ filename: name });
-    else suggest();
-  });
-} catch (e) {
-  console.warn('[YMD] onDeterminingFilename недоступен:', e && e.message);
-}
-
-function getSaveAs() {
-  return new Promise(resolve => chrome.storage.local.get('saveAs', d => resolve(!!d.saveAs)));
-}
-
-// Универсальная скачка + опциональная расшифровка + ID3-тэги.
-//
-// MV3 service worker НЕ имеет URL.createObjectURL, поэтому сохраняем через
-// data: URL с base64.
-//
-// opts:
-//   url       — audio URL (зашифрованный если key, иначе прямой)
-//   key       — опц., hex-ключ AES-CTR для расшифровки
-//   codec     — 'mp3'/'flac'/...; для mp3 встраивается ID3v2 APIC
-//   filename  — имя файла для chrome.downloads
-//   coverUri  — опц., 'avatars.yandex.net/.../%%' — заберём cover отсюда
-//   title/artist/album/year — для ID3 тэгов
-//   saveAs    — bool
-// fetch с таймаутом — иначе зависший хост держит кнопку в loading навсегда
-async function fetchWithTimeout(url, opts, ms) {
-  const ctrl = new AbortController();
-  const t = setTimeout(() => ctrl.abort(), ms || 90000);
+async function startDownload(url, filename, saveAs) {
+  expectedNames.set(url, filename);
+  // Если событие так и не пришло, не копим записи вечно
+  while (expectedNames.size > 30) expectedNames.delete(expectedNames.keys().next().value);
   try {
-    return await fetch(url, { ...opts, signal: ctrl.signal });
-  } finally {
-    clearTimeout(t);
+    return await chrome.downloads.download({ url, filename, saveAs: !!saveAs });
+  } catch (e) {
+    expectedNames.delete(url);
+    throw e;
   }
 }
 
-async function downloadAndTag(opts) {
-  // redirect: 'follow' — Яндекс отвечает 308 на часть треков и уводит на
-  // другой CDN-узел. Без этого файл сохранялся пустым (см. обсуждение #51).
-  const r = await fetchWithTimeout(opts.url, { credentials: 'omit', redirect: 'follow' }, 120000);
-  if (!r.ok) throw new Error(`Сервер ответил ${r.status} при скачивании аудио`);
-  let bytes = new Uint8Array(await r.arrayBuffer());
+const finishWaiters = new Map();  // downloadId → resolve
+const blobUrls = new Map();       // downloadId → blob: URL, который пора освободить
 
-  // Лучше честная ошибка, чем молча сохранённый пустой файл
-  if (bytes.length < 1024) {
-    throw new Error(
-      `Аудио скачалось пустым (${bytes.length} байт). Обычно это значит, что ` +
-      `ссылка устарела — обновите страницу и попробуйте снова.`
-    );
-  }
+function take(map, id) {
+  const value = map.get(id);
+  map.delete(id);
+  return value;
+}
 
-  // Расшифровка AES-CTR (V2 path Я.Музыки)
-  if (opts.key) {
-    const keyBytes = new Uint8Array(opts.key.length / 2);
-    for (let i = 0; i < keyBytes.length; i++) {
-      keyBytes[i] = parseInt(opts.key.substr(i * 2, 2), 16);
-    }
-    const cryptoKey = await crypto.subtle.importKey(
-      'raw', keyBytes, { name: 'AES-CTR' }, false, ['decrypt']
-    );
-    const counter = new Uint8Array(16);
-    const decryptedBuf = await crypto.subtle.decrypt(
-      { name: 'AES-CTR', counter, length: 32 }, cryptoKey, bytes
-    );
-    bytes = new Uint8Array(decryptedBuf);
-  }
+function releaseBlobOf(id) {
+  const url = take(blobUrls, id);
+  if (url) releaseBlobUrl(url);
+  return !!url;
+}
 
-  // Определяем РЕАЛЬНЫЙ контейнер по магическим байтам — поле codec из API
-  // ненадёжно (Яндекс зовёт flac-mp4 «flac», но это MP4-контейнер, не нативный
-  // FLAC). Сохранять MP4 как .flac → FLAC-декодеры выдают LOST_SYNC / "Not a flac".
-  let realContainer = detectContainer(bytes);  // 'flac' | 'm4a' | 'mp3' | 'unknown'
-  const debug = { codec: opts.codec || '', container: realContainer, coverUri: opts.coverUri || '', coverBytes: 0, tagged: false };
+// Один постоянный слушатель: он сработает, даже если service worker успели
+// остановить, пока человек выбирал папку. Раньше память после этого не
+// освобождалась до закрытия браузера.
+chrome.downloads.onChanged.addListener(async ({ id, state, error }) => {
+  if (state?.current !== 'complete' && state?.current !== 'interrupted') return;
+  // Итог берём из самого события: другое расширение («чистый список загрузок»)
+  // может стереть запись раньше, чем мы её прочитаем.
+  const finish = take(finishWaiters, id);
+  const released = releaseBlobOf(id);
+  const [item] = await chrome.downloads.search({ id }).catch(() => []);
+  finish?.(item || { state: state.current, error: error?.current });
+  if (!item) return;
+  if (!released && item.url.startsWith('blob:' + chrome.runtime.getURL(''))) releaseBlobUrl(item.url);
+  // data: URL живёт в памяти браузера, пока запись есть в списке загрузок.
+  // Файл при этом остаётся на месте.
+  if (item.url.startsWith('data:') && item.byExtensionId === chrome.runtime.id) chrome.downloads.erase({ id });
+});
 
-  // Чиним расширение файла под реальный контейнер
-  if (realContainer !== 'unknown') {
-    const wantExt = realContainer;  // flac/m4a/mp3
-    opts.filename = (opts.filename || 'track').replace(/\.[^.\/]+$/, '') + '.' + wantExt;
-    debug.filename = opts.filename;
-  }
+// Незаконченную загрузку стёрли из списка — файла не будет
+chrome.downloads.onErased.addListener((id) => {
+  take(finishWaiters, id)?.({ state: 'interrupted', error: 'USER_CANCELED' });
+  releaseBlobOf(id);
+});
 
-  // Скачиваем обложку (для всех контейнеров)
-  let coverBytes = null;
-  if (opts.coverUri && (realContainer === 'mp3' || realContainer === 'm4a')) {
-    try {
-      const coverUrl = coverUriToHttps(opts.coverUri, '600x600');
-      const cr = await fetchWithTimeout(coverUrl, { credentials: 'omit' }, 30000);
-      if (cr.ok) {
-        coverBytes = new Uint8Array(await cr.arrayBuffer());
-        debug.coverBytes = coverBytes.length;
-        console.log('[YMD] cover fetched:', coverBytes.length, 'bytes');
-      } else { debug.coverError = 'HTTP ' + cr.status; }
-    } catch (e) { debug.coverError = e.message; console.warn('[YMD] cover fetch failed:', e.message); }
-  }
-
-  // MP3 → ID3v2 APIC
-  if (realContainer === 'mp3' && (coverBytes || opts.title || opts.artist || opts.album || opts.lyrics)) {
-    try {
-      const tag = globalThis.YMD_ID3.buildID3v2({
-        title: opts.title, artist: opts.artist, album: opts.album, albumArtist: opts.albumArtist,
-        year: opts.year, genre: opts.genre, trackNum: opts.trackNum, trackTotal: opts.trackTotal,
-        discNum: opts.discNum, lyrics: opts.lyrics, cover: coverBytes, coverMime: 'image/jpeg',
-      });
-      bytes = globalThis.YMD_ID3.prependID3v2ToMP3(bytes, tag);
-      debug.tagged = true;
-      console.log('[YMD] ID3 embedded');
-    } catch (e) { debug.tagError = e.message; console.warn('[YMD] ID3 embed failed:', e.message); }
-  }
-
-  // M4A контейнер. Если это FLAC-в-MP4 и юзер выбрал нативный .flac —
-  // ремуксим в браузере (без ffmpeg) с тегами+обложкой. Иначе оставляем .m4a
-  // и добавляем covr atom.
-  if (realContainer === 'm4a') {
-    const tagOpts = {
-      title: opts.title, artist: opts.artist, album: opts.album, albumArtist: opts.albumArtist,
-      year: opts.year, genre: opts.genre, trackNum: opts.trackNum, trackTotal: opts.trackTotal,
-      discNum: opts.discNum, lyrics: opts.lyrics, cover: coverBytes, coverMime: 'image/jpeg',
+// Ждём, пока файл действительно окажется на диске: диск мог кончиться, запись
+// могла быть запрещена, а раньше это считалось успехом. null — итог неизвестен.
+function waitForDownload(id, ms) {
+  return new Promise((resolve) => {
+    const finish = (item) => {
+      clearTimeout(timer);
+      clearInterval(poll);
+      finishWaiters.delete(id);
+      if (item) releaseBlobOf(id);
+      resolve(item || null);
     };
-    let remuxed = false;
-    if (opts.flacNative) {
-      try {
-        // remux бросит если внутри не FLAC (например AAC) — тогда фолбэк на m4a
-        bytes = globalThis.YMD_FLACREMUX.remux(bytes, tagOpts);
-        realContainer = 'flac';
-        opts.filename = (opts.filename || 'track').replace(/\.[^.\/]+$/, '') + '.flac';
-        debug.filename = opts.filename;
-        debug.tagged = true;
-        debug.remuxed = true;
-        remuxed = true;
-        console.log('[YMD] FLAC-в-MP4 → нативный .flac (JS remux) + теги/обложка');
-      } catch (e) {
-        debug.remuxError = e.message;
-        console.warn('[YMD] flac remux skip (не FLAC или ошибка):', e.message);
-      }
-    }
-    if (!remuxed && (coverBytes || opts.title || opts.artist || opts.album || opts.lyrics)) {
-      try {
-        bytes = globalThis.YMD_MP4.addCoverToMp4(bytes, tagOpts);
-        debug.tagged = true;
-        console.log('[YMD] MP4 covr embedded');
-      } catch (e) { debug.tagError = e.message; console.warn('[YMD] MP4 covr failed (сохранён без обложки):', e.message); }
-    }
-  }
-
-  // Обложка уже вшита — освобождаем ссылку
-  coverBytes = null;
-
-  // Имя файла: подстраховка на случай пустого/слишком длинного (Windows ~255).
-  opts.filename = safeFilename(opts.filename, realContainer);
-  debug.filename = opts.filename;
-  const mime = mimeForContainer(realContainer);
-  const size = bytes.length;
-
-  // В Яндекс.Браузере blob: URL из offscreen иногда сохранялся как «Загруженное»
-  // (issue #47), поэтому для небольших файлов там оставляем data: URL.
-  // В Chrome и для любых крупных файлов (> 8 МБ) всегда используем blob: URL
-  // через offscreen — передача больших data: URL в chrome.downloads.download
-  // забивает память Browser Process и роняет браузер (issue #80).
-  const isYaBrowser = typeof navigator !== 'undefined' && /\bYaBrowser\b/i.test(navigator.userAgent || '');
-  const preferDataUrl = isYaBrowser && size <= 8 * 1024 * 1024;
-
-  if (!preferDataUrl) {
-    let blobId = null;
-    try {
-      blobId = 'ymd-' + (++blobCounter);
-      const url = await makeBlobUrlViaOffscreen(blobId, bytes, mime);
-      bytes = null;  // буфер уже передан (transfer), отпускаем ссылку
-      const id = await startDownload(url, opts.filename, opts.saveAs);
-      revokeBlobUrlLater(blobId, id);
-      debug.via = 'offscreen-blob';
-      return { ok: true, downloadId: id, size, debug };
-    } catch (e) {
-      if (blobId) revokeBlobUrl(blobId);
-      console.warn('[YMD] offscreen blob failed:', e.message);
-      debug.blobError = e.message;
-      // Если буфер уже был отчуждён или файл слишком большой — data: URL не поможет
-      if (!bytes || size > 15 * 1024 * 1024) throw e;
-    }
-  }
-
-  // ПУТЬ 2: data: URL (для небольших файлов в Я.Браузере или если offscreen недоступен).
-  const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
-  bytes = null;
-  const id = await startDownload(dataUrl, opts.filename, opts.saveAs);
-  debug.via = 'data-url';
-  return { ok: true, downloadId: id, size, debug };
+    const check = async () => {
+      const [item] = await chrome.downloads.search({ id });
+      if (item && item.state !== 'in_progress') finish(item);
+    };
+    const timer = setTimeout(finish, ms);
+    // Если событие потеряется, альбом не должен стоять три минуты на готовом файле
+    const poll = setInterval(check, 5000);
+    finishWaiters.set(id, finish);
+    check();
+  });
 }
 
-// base64 из байтов чанками (String.fromCharCode.apply падает на больших массивах)
-function bytesToBase64(bytes) {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+// Вместо нашего имени — номер blob-ссылки, «Загруженное» или «Без названия»
+function isNameLost(file, path, url) {
+  const name = file.split(/[\\/]/).pop();
+  if (!/\.(mp3|flac|m4a|aac|opus)$/i.test(name)) return true;
+  const generic = name.startsWith(url.split('/').pop()) || /^(загруженн|без названия|download|unnamed|untitled)/i.test(name);
+  return generic && !name.startsWith(path.split('/').pop().slice(0, 12));
+}
+
+function interruptedError(reason) {
+  if (reason === 'USER_CANCELED') return fail('cancelled', 'Сохранение отменено в браузере или менеджером загрузок');
+  if (reason === 'FILE_NO_SPACE') return fail('disk', 'На диске закончилось место');
+  if (/^FILE_/.test(reason || '')) {
+    return fail('disk', `Браузер не смог записать файл (${reason}). Проверьте папку загрузок и антивирус`);
   }
-  return btoa(binary);
+  return new Error(`Браузер прервал сохранение файла (${reason || 'неизвестная причина'})`);
 }
 
-// Правильный MIME помогает браузеру определить тип и не терять расширение
-function mimeForContainer(container) {
-  switch (container) {
-    case 'mp3': return 'audio/mpeg';
-    case 'flac': return 'audio/flac';
-    case 'm4a': return 'audio/mp4';
-    default: return 'application/octet-stream';
-  }
+// ═══════════════════════════════════════
+// OFFSCREEN: blob: URL ДЛЯ СОХРАНЕНИЯ
+// ═══════════════════════════════════════
+
+let offscreenReady = null;
+
+// Общий на всех: два одновременных скачивания иначе не дожидались загрузки
+// документа, и одно из них падало.
+function ensureOffscreen() {
+  offscreenReady ??= createOffscreen().finally(() => { offscreenReady = null; });
+  return offscreenReady;
 }
 
-// Гарантируем непустое, валидное и не слишком длинное имя с расширением
-function safeFilename(name, container) {
-  const ext = (container && container !== 'unknown') ? container : 'mp3';
-  let n = String(name || '').trim();
-  // запрещённые в Windows символы + control-символы
-  n = n.replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/\\/g, '_');
-  // оставляем только последний сегмент пути (папка допустима для batch)
-  const parts = n.split('/').filter(Boolean).map(p => p.trim()).filter(Boolean);
-  if (!parts.length) return `track.${ext}`;
-  let base = parts.pop();
-  if (!base || base === '.' || base === '..') base = `track.${ext}`;
-  // ограничиваем длину имени (Windows: путь ≤255)
-  const dot = base.lastIndexOf('.');
-  let stem = dot > 0 ? base.slice(0, dot) : base;
-  let e = dot > 0 ? base.slice(dot + 1) : '';
-  if (!e) e = ext;
-  if (stem.length > 120) stem = stem.slice(0, 120).trim();
-  if (!stem) stem = 'track';
-  base = `${stem}.${e}`;
-  return parts.length ? `${parts.join('/')}/${base}` : base;
-}
-
-// ─────────────────────── OFFSCREEN BLOB HELPER ───────────────────────
-let blobCounter = 0;
-
-async function ensureOffscreen() {
-  // hasDocument есть не во всех версиях — пробуем, иначе ловим "already exists"
-  try {
-    if (chrome.offscreen.hasDocument) {
-      const has = await chrome.offscreen.hasDocument();
-      if (has) return;
-    }
-  } catch {}
+async function createOffscreen() {
+  if (await chrome.offscreen.hasDocument?.()) return;
   try {
     await chrome.offscreen.createDocument({
       url: 'offscreen.html',
       reasons: ['BLOBS'],
-      justification: 'Создание blob: URL для сохранения больших аудио-файлов (FLAC).',
+      justification: 'Создание blob: URL для сохранения аудиофайлов.',
     });
   } catch (e) {
-    // "Only a single offscreen document may be created" — значит уже есть, ок.
+    // «Only a single offscreen document may be created» — значит, уже есть
     if (!/single offscreen|already/i.test(e.message || '')) throw e;
   }
 }
 
 async function findOffscreenClient() {
-  const offscreenUrl = chrome.runtime.getURL('offscreen.html');
-  const list = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
-  return list.find(c => c.url === offscreenUrl) || null;
+  const url = chrome.runtime.getURL('offscreen.html');
+  for (let i = 0; i < 30; i++) {
+    const list = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
+    const client = list.find(c => c.url === url);
+    if (client) return client;
+    await sleep(100);
+  }
+  throw new Error('служебная страница расширения не открылась');
 }
 
-async function makeBlobUrlViaOffscreen(id, bytes, mime) {
+// Передаёт байты без копирования: после вызова bytes пуст
+async function makeBlobUrl(bytes, mime) {
   if (!chrome.offscreen) throw new Error('offscreen API недоступен');
   await ensureOffscreen();
-  let client = await findOffscreenClient();
-  if (!client) {
-    await new Promise(r => setTimeout(r, 100));
-    client = await findOffscreenClient();
-  }
-  if (!client) throw new Error('offscreen client не найден');
-
-  // Передаём ArrayBuffer с zero-copy transfer (без JSON-сериализации sendMessage).
-  const buffer = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
-    ? bytes.buffer
-    : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const client = await findOffscreenClient();
+  const buffer = bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
 
   return new Promise((resolve, reject) => {
-    const ch = new MessageChannel();
+    const { port1, port2 } = new MessageChannel();
+    let late = false;
     const timer = setTimeout(() => {
-      ch.port1.onmessage = null;
-      reject(new Error('offscreen makeBlobUrl timeout'));
-    }, 15000);
-    ch.port1.onmessage = (event) => {
+      late = true;
+      reject(new Error('служебная страница расширения не ответила'));
+    }, 30000);
+    port1.onmessage = ({ data }) => {
       clearTimeout(timer);
-      ch.port1.onmessage = null;
-      const resp = event.data;
-      if (!resp || !resp.ok) reject(new Error(resp?.error || 'makeBlobUrl failed'));
-      else resolve(resp.url);
+      port1.close();
+      if (late) { if (data?.url) releaseBlobUrl(data.url); return; }
+      if (data?.ok) resolve(data.url);
+      else reject(new Error(data?.error || 'не удалось создать blob'));
     };
-    client.postMessage(
-      { target: 'offscreen', action: 'makeBlobUrl', id, buffer, mime },
-      [buffer, ch.port2]
-    );
+    client.postMessage({ target: 'offscreen', action: 'makeBlobUrl', buffer, mime }, [buffer, port2]);
   });
 }
 
-function revokeBlobUrl(id) {
-  chrome.runtime.sendMessage({ target: 'offscreen', action: 'revokeBlobUrl', id }).catch(() => {});
+function releaseBlobUrl(url) {
+  chrome.runtime.sendMessage({ target: 'offscreen', action: 'revokeBlobUrl', url }).catch(() => {});
 }
 
-function revokeBlobUrlLater(id, downloadId) {
-  let done = false;
-  let timer = null;
-  const cleanup = () => {
-    if (done) return;
-    done = true;
-    if (timer) clearTimeout(timer);
-    chrome.downloads.onChanged.removeListener(onChanged);
-    revokeBlobUrl(id);
-  };
-  const onChanged = (delta) => {
-    if (delta.id === downloadId && delta.state &&
-        (delta.state.current === 'complete' || delta.state.current === 'interrupted')) {
-      cleanup();
+// ═══════════════════════════════════════
+// ПОЛУЧЕНИЕ И СОХРАНЕНИЕ АУДИО
+// ═══════════════════════════════════════
+
+// Скачивает файл целиком. Таймаут — на простой, а не на всё сразу: большой
+// FLAC на медленном интернете качается долго, но не должен висеть вечно, если
+// сервер замолчал на середине.
+async function fetchBytes(url, { idleMs = 30000, tries = 2, signal } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    const ctrl = new AbortController();
+    const stop = () => ctrl.abort();
+    let timer = setTimeout(stop, idleMs);
+    let error;
+    try {
+      if (signal?.aborted) throw fail('stopped', 'Остановлено');
+      signal?.addEventListener('abort', stop);
+      // redirect: 'follow' — Яндекс отвечает 308 на часть треков и уводит на
+      // другой CDN-узел. Без этого файл сохранялся пустым (обсуждение #51).
+      const r = await fetch(url, { credentials: 'omit', redirect: 'follow', signal: ctrl.signal });
+      if (!r.ok) {
+        const temporary = r.status === 429 || r.status >= 500;
+        throw fail(temporary ? 'temp' : 'http', `Сервер ответил ${r.status} при скачивании аудио`);
+      }
+      const parts = [];
+      let size = 0;
+      const reader = r.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        size += value.length;
+        clearTimeout(timer);
+        timer = setTimeout(stop, idleMs);
+      }
+      const out = new Uint8Array(size);
+      let offset = 0;
+      for (const part of parts) { out.set(part, offset); offset += part.length; }
+      return out;
+    } catch (e) {
+      if (signal?.aborted) error = fail('stopped', 'Остановлено');
+      else if (e.code && typeof e.code === 'string') error = e;
+      else if (ctrl.signal.aborted) error = fail('net', 'Сервер перестал отвечать во время скачивания');
+      else error = fail('net', 'Соединение оборвалось во время скачивания');
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
     }
-  };
-  chrome.downloads.onChanged.addListener(onChanged);
-  // Локальный blob: часто успевает завершиться раньше, чем мы подписались на onChanged
-  chrome.downloads.search({ id: downloadId }, (items) => {
-    const st = items && items[0] && items[0].state;
-    if (st === 'complete' || st === 'interrupted') cleanup();
-  });
-  // Страховка: revoke + снять listener через 2 минуты в любом случае
-  timer = setTimeout(cleanup, 2 * 60 * 1000);
+    if (!RETRY_CODES.has(error.code) || attempt >= tries) throw error;
+    await sleep(globalThis.YMD.utils.retryDelay * 2);
+  }
 }
 
-// Определение реального аудио-контейнера по магическим байтам.
-function detectContainer(bytes) {
-  if (!bytes || bytes.length < 12) return 'unknown';
-  // fLaC — нативный FLAC
-  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) return 'flac';
-  // ....ftyp — MP4/M4A контейнер (offset 4)
-  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) return 'm4a';
-  // ID3 tag — mp3
-  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return 'mp3';
-  // MPEG audio frame sync (0xFFEx/0xFFFx) — mp3 без ID3
-  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return 'mp3';
+// HLS: плейлист со списком кусочков (SoundCloud). Склеиваем их в один файл.
+async function fetchHls(url, opts) {
+  const text = new TextDecoder().decode(await fetchBytes(url, opts));
+  if (/#EXT-X-KEY:(?!METHOD=NONE)/.test(text)) throw fail('drm', 'Этот трек защищён от скачивания');
+  if (/BYTERANGE/.test(text)) throw new Error('Неизвестный формат потока (BYTERANGE)');
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  if (!lines.length) throw new Error('Пустой список фрагментов аудио');
+  if (/#EXT-X-STREAM-INF/.test(text)) return fetchHls(new URL(lines[0], url).href, opts);
+
+  const init = text.match(/#EXT-X-MAP:.*?URI="([^"]+)"/)?.[1];
+  const urls = [...(init ? [init] : []), ...lines].map(l => new URL(l, url).href);
+  const parts = [];
+  for (const u of urls) parts.push(await fetchBytes(u, { ...opts, tries: 3 }));
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const part of parts) { out.set(part, offset); offset += part.length; }
+  return out;
+}
+
+async function decryptAesCtr(bytes, hexKey) {
+  const raw = new Uint8Array(hexKey.match(/../g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'AES-CTR' }, false, ['decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: 'AES-CTR', counter: new Uint8Array(16), length: 32 }, key, bytes
+  ));
+}
+
+// Настоящий контейнер по первым байтам: полю codec из API верить нельзя,
+// Яндекс зовёт «flac» и FLAC внутри MP4.
+function detectContainer(b) {
+  if (!b || b.length < 12) return 'unknown';
+  if (b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43) return 'flac';  // fLaC
+  if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) return 'm4a';   // ....ftyp
+  if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) return 'mp3';                    // ID3
+  if (b[0] === 0xff && (b[1] & 0xe0) === 0xe0) return 'mp3';                            // кадр MPEG
   return 'unknown';
 }
 
-function coverUriToHttps(uri, size = '600x600') {
-  if (!uri) return null;
-  if (!uri.startsWith('http')) uri = 'https://' + uri;
-  return uri.replace('%%', size);
+const MIME = { mp3: 'audio/mpeg', flac: 'audio/flac', m4a: 'audio/mp4' };
+
+function coverUriToHttps(uri, size) {
+  return (uri.startsWith('http') ? uri : 'https://' + uri).replace('%%', size);
 }
 
-// ═══════════════════════════════════════
-// PASTE-LINK FLOW (cross-service)
-// ═══════════════════════════════════════
+// Скачать, расшифровать, вшить теги и обложку, сохранить.
+//
+// opts:
+//   url, hls   — ссылка на аудио; hls — это плейлист с кусочками
+//   key        — hex-ключ AES-CTR, если файл зашифрован
+//   filename   — путь внутри папки загрузок, расширение поправим по содержимому
+//   flacNative — достать FLAC из MP4 в настоящий .flac
+//   title, artist, album, albumArtist, year, genre, trackNum, trackTotal,
+//   discNum, lyrics, coverUri — теги
+//   saveAs     — спросить, куда сохранить
+//   signal     — остановка по кнопке
+async function downloadAndTag(opts) {
+  const { signal } = opts;
+  let bytes = opts.hls ? await fetchHls(opts.url, { signal }) : await fetchBytes(opts.url, { signal });
 
-function pushProgress(payload) {
-  chrome.runtime.sendMessage({ action: 'pasteProgress', ...payload }).catch(() => {});
-}
-
-async function downloadByUrl(rawUrl) {
-  const detected = globalThis.YMD.registry.detectByUrl(rawUrl);
-  if (!detected) {
-    pushProgress({ status: 'error', message: 'Сервис не распознан. Проверьте ссылку.' });
-    return { success: false, error: 'Сервис не распознан' };
+  // Лучше честная ошибка, чем молча сохранённый пустой файл
+  if (bytes.length < 1024) {
+    throw fail('empty', `Аудио скачалось пустым (${bytes.length} байт). Обновите страницу и попробуйте снова`);
   }
-  const { service, parsed } = detected;
-  pushProgress({ status: 'starting', service: service.displayName, type: parsed.type });
+  if (opts.key) bytes = await decryptAesCtr(bytes, opts.key);
 
-  let tracks;
-  try {
-    tracks = await service.listTracks(parsed);
-  } catch (err) {
-    pushProgress({ status: 'error', message: 'Не удалось получить треки: ' + err.message });
-    return { success: false, error: err.message };
-  }
+  let container = detectContainer(bytes);
+  const debug = { codec: opts.codec || '', container, tagged: false };
 
-  if (!tracks?.length) {
-    pushProgress({ status: 'error', message: 'Треки не найдены' });
-    return { success: false, error: 'Треки не найдены' };
-  }
-
-  const saveAs = await getSaveAs();
-  const flacNative = await new Promise(r => chrome.storage.local.get('yamFlacNative', d => r(d?.yamFlacNative !== false)));
-  const wantLyrics = await new Promise(r => chrome.storage.local.get('yamLyrics', d => r(!!(d && d.yamLyrics))));
-  const folder = service.name; // subfolder per service for batch downloads
-  let downloaded = 0;
-  let lastError = '';
-  const isBatch = tracks.length > 1;
-
-  for (let i = 0; i < tracks.length; i++) {
-    const t = tracks[i];
-    const labelTitle = (t.artist && t.title) ? `${t.artist} - ${t.title}` : (t.title || `track ${i + 1}`);
-    pushProgress({ status: 'progress', current: i + 1, total: tracks.length, title: labelTitle });
+  let cover = null;
+  if (opts.coverUri && (container === 'mp3' || container === 'm4a')) {
     try {
-      // Текст песни (если включено и сервис Я.Музыка)
-      if (wantLyrics && service.name === 'yandex' && service.fetchLyrics && !t.lyrics) {
-        try { t.lyrics = await service.fetchLyrics(t.trackId); } catch {}
-      }
-      const result = await service.getAudioUrl(t, {});
-      if (!result) throw new Error('audio URL пустой');
-      const filename = service.getFilename(t) || `track.mp3`;
-      const fullName = isBatch ? `${folder}/${filename}` : filename;
-
-      // Унификация: всегда идём через downloadAndTag (он вшивает ID3/cover
-      // если codec=mp3 и есть coverUri). Для Bandcamp/SoundCloud где codec
-      // не указан — просто save через data URL без тегов.
-      const audioUrl = typeof result === 'string' ? result : result.url;
-      const encryptedKey = (typeof result === 'object') ? result.key : null;
-      const codecVal = (typeof result === 'object' && result.codec) ? result.codec : (t._codec || '');
-      let res;
-      if (encryptedKey || (service.name === 'yandex' && t.coverUri)) {
-        const dl = await downloadAndTag({
-          url: audioUrl,
-          key: encryptedKey,
-          codec: codecVal,
-          filename: fullName,
-          coverUri: t.coverUri || '',
-          title: t.title || '',
-          artist: t.artist || '',
-          album: t.album || '',
-          albumArtist: t.albumArtist || '',
-          year: t.year || '',
-          genre: t.genre || '',
-          trackNum: t.trackNum || 0,
-          trackTotal: t.trackTotal || 0,
-          discNum: t.discNum || 0,
-          lyrics: t.lyrics || '',
-          flacNative,
-          saveAs: saveAs && !isBatch,
-        });
-        res = { success: dl.ok, error: dl.error };
-      } else {
-        res = await chromeDownload(audioUrl, fullName, saveAs && !isBatch);
-      }
-      if (res.success) downloaded++;
-      else { lastError = res.error || 'ошибка скачивания'; console.warn('[YMD] download failed:', res.error); }
-    } catch (err) {
-      lastError = err.message || String(err);
-      console.warn('[YMD] track failed:', err);
+      cover = await fetchBytes(coverUriToHttps(opts.coverUri, '600x600'), { signal });
+      debug.coverBytes = cover.length;
+    } catch (e) {
+      if (e.code === 'stopped') throw e;
+      debug.coverError = e.message;
     }
-    if (i < tracks.length - 1) await globalThis.YMD.utils.sleep(400);
   }
-  pushProgress({ status: 'done', downloaded, total: tracks.length });
-  if (!downloaded) {
-    return { success: false, error: `Не скачан ни один трек из ${tracks.length}: ${lastError}` };
+  const tags = {
+    title: opts.title, artist: opts.artist, album: opts.album, albumArtist: opts.albumArtist,
+    year: opts.year, genre: opts.genre, trackNum: opts.trackNum, trackTotal: opts.trackTotal,
+    discNum: opts.discNum, lyrics: opts.lyrics,
+    cover, coverMime: cover && cover[0] === 0x89 ? 'image/png' : 'image/jpeg',
+  };
+  const hasTags = !!(cover || opts.title || opts.artist || opts.album || opts.lyrics);
+
+  if (container === 'mp3' && hasTags) {
+    try {
+      bytes = globalThis.YMD_ID3.prependID3v2ToMP3(bytes, globalThis.YMD_ID3.buildID3v2(tags));
+      debug.tagged = true;
+    } catch (e) { debug.tagError = e.message; }
   }
-  return { success: true, downloaded, total: tracks.length, error: lastError };
+  if (container === 'm4a' && opts.flacNative) {
+    try {
+      // Бросит ошибку, если внутри не FLAC (например, AAC) — тогда остаёмся на .m4a
+      bytes = globalThis.YMD_FLACREMUX.remux(bytes, tags);
+      container = 'flac';
+      debug.remuxed = debug.tagged = true;
+    } catch (e) { debug.remuxError = e.message; }
+  }
+  if (container === 'm4a' && hasTags) {
+    try {
+      bytes = globalThis.YMD_MP4.addCoverToMp4(bytes, tags);
+      debug.tagged = true;
+    } catch (e) { debug.tagError = e.message; }
+  }
+  if (debug.tagError || debug.coverError) console.warn('[YMD] теги:', debug.tagError, debug.coverError);
+  if (signal?.aborted) throw fail('stopped', 'Остановлено');
+
+  const path = globalThis.YMD.utils.safePath(opts.filename, container === 'unknown' ? '' : container);
+  const size = bytes.length;
+  const saved = await saveBytes(bytes, MIME[container] || 'application/octet-stream', path, opts.saveAs);
+  Object.assign(debug, { via: saved.via, blobError: saved.blobError });
+
+  if (saved.misnamed && !opts.retried) {
+    // Я.Браузер когда-то сохранял blob: под именем «Загруженное» (issue #47).
+    // Если это повторилось, в этом браузере дальше сохраняем через data: URL.
+    await chrome.storage.local.set({ ymdDataUrls: true });
+    await chrome.downloads.removeFile(saved.downloadId).catch(() => {});
+    return downloadAndTag({ ...opts, retried: true });
+  }
+  return { ok: true, downloadId: saved.downloadId, size, filename: path.split('/').pop(), debug };
+}
+
+const DATA_URL_LIMIT = 64 * 1024 * 1024;
+
+// Основной путь — blob: URL. data: URL — запасной: каждый такой файл оседает в
+// памяти самого браузера, и на длинном плейлисте он падал (issue #80).
+async function saveBytes(bytes, mime, path, saveAs) {
+  const size = bytes.length;
+  let url = '';
+  let via = 'offscreen-blob';
+  let blobError;
+  const { ymdDataUrls } = await chrome.storage.local.get('ymdDataUrls');
+  if (!ymdDataUrls) {
+    try {
+      url = await makeBlobUrl(bytes, mime);
+    } catch (e) {
+      blobError = e.message;
+      // Байты уже переданы (длина стала 0) — сохранять нечего. Раньше здесь
+      // получался пустой файл с отметкой «скачано».
+      if (bytes.length !== size || size > DATA_URL_LIMIT) {
+        throw new Error('Не удалось подготовить файл к сохранению: ' + e.message);
+      }
+    }
+  }
+  if (!url) {
+    via = 'data-url';
+    url = `data:${mime};base64,${bytesToBase64(bytes)}`;
+  }
+
+  let downloadId;
+  try {
+    downloadId = await startDownload(url, path, saveAs);
+  } catch (e) {
+    if (via === 'offscreen-blob') releaseBlobUrl(url);
+    throw e;
+  }
+  if (via === 'offscreen-blob') blobUrls.set(downloadId, url);
+  // В окне «Сохранить как» человек может думать сколько угодно
+  if (saveAs) return { downloadId, via, blobError };
+
+  const item = await waitForDownload(downloadId, 3 * 60 * 1000);
+  if (item?.state === 'interrupted') throw interruptedError(item.error);
+  const misnamed = via === 'offscreen-blob' && !!item?.filename && isNameLost(item.filename, path, url);
+  return { downloadId, via, blobError, misnamed };
+}
+
+// Частями: String.fromCharCode.apply падает на больших массивах
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
 }
 
 // ═══════════════════════════════════════
-// MESSAGES
+// ОДИН ТРЕК
 // ═══════════════════════════════════════
+
+function getPrefs() {
+  return chrome.storage.local.get(['saveAs', 'yamFlacNative', 'yamLyrics', 'batchFolders']);
+}
+
+// Кнопка «Остановить» срабатывает сразу, даже если сервер молчит и запрос висит
+function untilStopped(promise, signal) {
+  if (!signal) return promise;
+  return Promise.race([promise, new Promise((_, reject) => {
+    const stop = () => reject(fail('stopped', 'Остановлено'));
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  })]);
+}
+
+async function prepareTrack(service, track, prefs) {
+  const source = await service.getAudioUrl(track);
+  try { await service.enrichTrack?.(track); } catch (e) { console.warn('[YMD] метаданные:', e.message); }
+  if (prefs.yamLyrics && service.fetchLyrics && !track.lyrics) track.lyrics = await service.fetchLyrics(track.trackId);
+  return source;
+}
+
+// toPath — во что превратить имя файла (для альбома — папка и номер)
+async function downloadTrack(service, track, prefs, { signal, saveAs, toPath } = {}) {
+  const source = await untilStopped(prepareTrack(service, track, prefs), signal);
+  const filename = service.getFilename(track);
+  return downloadAndTag({
+    ...source,
+    filename: toPath ? toPath(filename) : filename,
+    title: track.title, artist: track.artist, album: track.album, albumArtist: track.albumArtist,
+    year: track.year, genre: track.genre, trackNum: track.trackNum, trackTotal: track.trackTotal,
+    discNum: track.discNum, lyrics: track.lyrics, coverUri: track.coverUri,
+    flacNative: prefs.yamFlacNative !== false,
+    saveAs, signal,
+  });
+}
+
+// Кнопки у треков и плавающая кнопка на странице
+async function downloadPageTrack({ trackId, albumId }) {
+  const service = globalThis.YMD.registry.get('yandex');
+  try {
+    const prefs = await getPrefs();
+    const [track] = await service.listTracks({ type: 'track', trackId, albumId });
+    const res = await downloadTrack(service, track, prefs, { saveAs: !!prefs.saveAs });
+    const quality = track._codec === 'flac' ? 'FLAC' : `${String(track._codec || '').toUpperCase()} ${track._bitrate || ''}`.trim();
+    return { success: true, filename: res.filename, quality };
+  } catch (e) {
+    console.warn('[YMD] трек не скачан:', e);
+    return { success: false, error: e.message || String(e), code: e.code };
+  }
+}
+
+// ═══════════════════════════════════════
+// АЛЬБОМЫ, ПЛЕЙЛИСТЫ И ССЫЛКИ
+// ═══════════════════════════════════════
+// Одно скачивание за раз. Состояние видят попап (сразу при открытии) и кнопки
+// на страницах, поэтому повторный клик не запускает всё заново.
+
+let job = null;
+let jobAbort = null;
+
+// Браузер мог остановить расширение посреди альбома. В памяти следов нет, а
+// для людей скачивание так и висело бы «в процессе».
+const jobRestored = chrome.storage.session.get('ymdJob').then(({ ymdJob }) => {
+  if (job || !ymdJob) return;
+  job = isJobActive(ymdJob) ? { ...ymdJob, status: 'interrupted' } : ymdJob;
+  if (job !== ymdJob) updateJob({});
+});
+
+// Раз в сутки смотрим, не вышла ли новая версия (сам браузер её не поставит).
+// «NEW» не должен затирать на значке итог скачивания, которого ещё не видели.
+jobRestored.then(() => globalThis.YMD.update.check())
+  .then(() => { if (job && !job.seen) showJobBadge(); })
+  .catch(() => {});
+
+// Ход скачивания, потом итог — он останется, пока человек не откроет попап
+function showJobBadge() {
+  if (isJobActive(job)) {
+    if (job.status === 'running' && job.total > 1) setBadge(String(job.current), '#ffdb4d');
+  } else if (!job || job.seen || job.status === 'stopped') {
+    resetBadge();
+  } else {
+    const ok = jobSummary(job).type !== 'error';
+    setBadge(ok ? '✓' : '!', ok ? '#4caf50' : '#f44336');
+  }
+}
+
+function updateJob(patch) {
+  Object.assign(job, patch);
+  const snapshot = { ...job, failed: job.failed.slice(0, 50), failedCount: job.failed.length };
+  chrome.storage.session.set({ ymdJob: snapshot });
+  const message = { action: 'ymdJob', job: snapshot };
+  chrome.runtime.sendMessage(message).catch(() => {});
+  chrome.tabs.query({ url: YANDEX_PAGES }).then((tabs) => {
+    for (const tab of tabs) chrome.tabs.sendMessage(tab.id, message).catch(() => {});
+  });
+
+  showJobBadge();
+  return snapshot;
+}
+
+function startJob(url) {
+  if (isJobActive(job)) {
+    const progress = job.total ? ` ${job.current}/${job.total}` : '';
+    return { started: false, code: 'busy', error: `Уже идёт скачивание: ${job.label}${progress}. Дождитесь конца или остановите его` };
+  }
+  const detected = globalThis.YMD.registry.detectByUrl(url);
+  if (!detected) {
+    return { started: false, code: 'unsupported', error: globalThis.YMD.registry.explainUnsupported(url) };
+  }
+  jobAbort = new AbortController();
+  job = {
+    key: globalThis.YMD.registry.keyOf(detected),
+    label: detected.service.displayName,
+    status: 'listing', title: 'Получаю список треков…',
+    current: 0, total: 0, downloaded: 0, downgraded: 0, failed: [],
+  };
+  updateJob({});
+  const promise = withKeepAlive(() => runJob(detected, jobAbort.signal)).catch((e) => {
+    console.warn('[YMD] скачивание остановлено:', e);
+    updateJob(jobAbort.signal.aborted ? { status: 'stopped' } : { status: 'error', error: e.message, code: e.code });
+  });
+  return { started: true, job, promise };
+}
+
+// Причина, общая для всех треков: сеть, диск, аккаунт без Плюса, отменённые
+// окна сохранения. Несколько таких сбоев подряд — дальше будет то же самое.
+const SHARED_CODES = new Set(['net', 'temp', 'disk', 'preview', 'cancelled']);
+
+async function runJob({ service, parsed }, signal) {
+  const onProgress = (title) => { if (!signal.aborted) updateJob({ title }); };
+  const tracks = await untilStopped(service.listTracks(parsed, { signal, onProgress }), signal);
+  if (!tracks.length) throw fail('norights', tracks.skippedNote || 'Здесь нет треков, которые можно скачать');
+  const prefs = await getPrefs();
+  const isBatch = tracks.length > 1;
+  const collection = tracks.collection;
+  const nameOf = (t) => [t.artist, t.title].filter(Boolean).join(' - ') || 'Трек ' + (t.trackId || t.id);
+  updateJob({
+    status: 'running', total: tracks.length, skippedNote: tracks.skippedNote || '',
+    label: (isBatch && collection?.title) || nameOf(tracks[0]),
+  });
+
+  let fatal = null;
+
+  const run = async (items, repeat) => {
+    const again = [];
+    let streak = 0;  // сбоев подряд: без сети 500 треков «качались» бы часами
+    for (const { track, index } of items) {
+      if (fatal || signal.aborted) break;
+      updateJob({ title: (repeat ? 'Ещё раз: ' : '') + nameOf(track), ...(repeat ? {} : { current: index + 1 }) });
+      try {
+        track._downgraded = false;
+        const res = await downloadTrack(service, track, prefs, {
+          signal,
+          // Окно «Сохранить как» на каждый трек альбома никому не нужно
+          saveAs: !!prefs.saveAs && !isBatch,
+          toPath: isBatch && prefs.batchFolders !== false
+            ? (name) => globalThis.YMD.utils.batchPath(name, track, index, tracks.length, collection)
+            : null,
+        });
+        streak = 0;
+        updateJob({
+          downloaded: job.downloaded + 1, filename: res.filename,
+          downgraded: job.downgraded + (track._downgraded ? 1 : 0),
+        });
+      } catch (e) {
+        if (signal.aborted) break;
+        console.warn('[YMD] трек не скачан:', nameOf(track), e);
+        // «Нет прав на трек» — тоже ответ: значит, связь есть
+        streak = SHARED_CODES.has(e.code) ? streak + 1 : 0;
+        if (STOP_CODES.has(e.code) || streak >= 5) fatal = e;
+        else if (!repeat && RETRY_CODES.has(e.code)) again.push({ track, index });
+        else job.failed.push({ title: nameOf(track), error: e.message || String(e), code: e.code });
+      }
+      if (index < tracks.length - 1) await sleep(400);
+    }
+    return again;
+  };
+
+  // Второй круг — для треков, которым помешал временный сбой
+  const again = await run(tracks.map((track, index) => ({ track, index })), false);
+  if (!fatal) await run(again, true);
+
+  if (signal.aborted) return updateJob({ status: 'stopped' });
+  if (fatal && isBatch) return updateJob({ status: 'error', error: fatal.message, code: fatal.code });
+  if (fatal) job.failed.push({ title: job.label, error: fatal.message, code: fatal.code });
+  updateJob({ status: 'done', current: tracks.length });
+}
+
+// ═══════════════════════════════════════
+// СООБЩЕНИЯ
+// ═══════════════════════════════════════
+
+// Активная вкладка с Яндекс Музыкой → её content.js
+async function askActiveTab(action) {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  // Без разрешения tabs адрес виден только у страниц Яндекс Музыки — остальные не нужны
+  if (!/^https?:\/\/music\.yandex\.[a-z]+\//.test(tab?.url || '')) {
+    return { success: false, code: 'unsupported', error: 'Откройте Яндекс Музыку' };
+  }
+  try {
+    return await chrome.tabs.sendMessage(tab.id, { action });
+  } catch {
+    return { success: false, code: 'reload', error: 'Обновите страницу Яндекс Музыки (F5), чтобы появились кнопки' };
+  }
+}
+
+const HANDLERS = {
+  getCurrentTrack: () => askActiveTab('getPlayerInfo'),
+  dlCurrentTrack: () => askActiveTab('dlCurrentTrack'),
+  downloadPageTrack: (m) => withKeepAlive(() => downloadPageTrack(m)),
+
+  detectUrl({ url }) {
+    const d = globalThis.YMD.registry.detectByUrl(url);
+    return d
+      ? { success: true, displayName: d.service.displayName, type: d.parsed.type }
+      : { success: false, error: globalThis.YMD.registry.explainUnsupported(url) };
+  },
+
+  startJob({ url }) {
+    const { promise, ...res } = startJob(url);
+    return res;
+  },
+  // Расширение могло только что проснуться и ещё не вспомнить, что качало
+  async getJob() {
+    await jobRestored;
+    return job && { ...job, failedCount: job.failedCount ?? job.failed.length };
+  },
+  stopJob() { jobAbort?.abort(); return true; },
+  // Итог увидели в попапе: больше не показываем
+  async jobSeen() {
+    await jobRestored;
+    if (job && !isJobActive(job)) {
+      job.seen = true;
+      chrome.storage.session.set({ ymdJob: { ...job, failed: job.failed.slice(0, 50) } });
+    }
+    if (!isJobActive(job)) resetBadge();
+    return true;
+  },
+
+  openTokenPage() { chrome.tabs.create({ url: globalThis.YMD.OAUTH_URL }); return true; },
+};
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === 'getCapturedAudio') {
-    const tabId = message.tabId || sender.tab?.id;
-    const urls = capturedAudio[tabId] || [];
-    const fresh = urls.filter(u => Date.now() - u.timestamp < 5 * 60 * 1000);
-    if (fresh.length > 0) sendResponse({ success: true, url: fresh[0].url, count: fresh.length });
-    else sendResponse({ success: false, error: 'Нет перехваченных URL. Переключите трек.' });
-    return true;
-  }
-
-  if (message.action === 'download') {
-    const url = message.url;
-    const filename = message.filename || 'track.mp3';
-    chrome.storage.local.get('saveAs', (data) => {
-      const saveAs = !!data.saveAs;
-      startDownload(url, filename, saveAs).then(
-        (downloadId) => sendResponse({ success: true, downloadId }),
-        (e) => {
-          if (!saveAs) { sendResponse({ success: false, error: e.message }); return; }
-          chrome.downloads.download({ url, saveAs: true }, (id2) => {
-            if (chrome.runtime.lastError) sendResponse({ success: false, error: chrome.runtime.lastError.message });
-            else sendResponse({ success: true, downloadId: id2 });
-          });
-        });
-    });
-    return true;
-  }
-
-  if (message.action === 'getCurrentTrack') {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs?.[0];
-      if (!tab?.url?.includes('music.yandex')) { sendResponse({ success: false, error: 'Откройте music.yandex' }); return; }
-      chrome.tabs.sendMessage(tab.id, { action: 'getPlayerInfo' }, (resp) => {
-        if (chrome.runtime.lastError) sendResponse({ success: false, error: 'Перезагрузите страницу (F5)' });
-        else sendResponse(resp || { success: false });
-      });
-    });
-    return true;
-  }
-
-  if (message.action === 'dlCurrentTrack') {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs?.[0];
-      if (!tab?.url?.includes('music.yandex')) { sendResponse({ success: false, error: 'Откройте music.yandex' }); return; }
-      chrome.tabs.sendMessage(tab.id, { action: 'dlCurrentTrack' }, (resp) => {
-        if (chrome.runtime.lastError) sendResponse({ success: false, error: 'Перезагрузите страницу (F5)' });
-        else sendResponse(resp || { success: false });
-      });
-    });
-    return true;
-  }
-
-  if (message.action === 'downloadEncrypted' || message.action === 'downloadAndTag') {
-    downloadAndTag({
-      url: message.url,
-      key: message.key,
-      codec: message.codec,
-      filename: message.filename,
-      coverUri: message.coverUri,
-      title: message.title,
-      artist: message.artist,
-      album: message.album,
-      albumArtist: message.albumArtist,
-      year: message.year,
-      genre: message.genre,
-      trackNum: message.trackNum,
-      trackTotal: message.trackTotal,
-      discNum: message.discNum,
-      lyrics: message.lyrics,
-      flacNative: !!message.flacNative,
-      saveAs: !!message.saveAs,
-    })
-      .then(res => sendResponse(res))
-      .catch(err => sendResponse({ ok: false, error: err.message || String(err) }));
-    return true;
-  }
-
-  if (message.action === 'corsProxyFetch') {
-    // Кросс-доменный fetch из background (host_permissions обходят CORS).
-    // Используется для storage.mds.yandex.net и подобных хостов которые не дают CORS.
-    const url = message.url;
-    const headers = message.headers || {};
-    fetch(url, { headers })
-      .then(async (r) => {
-        const body = await r.text();
-        if (!r.ok) sendResponse({ ok: false, error: `HTTP ${r.status}`, status: r.status, body });
-        else sendResponse({ ok: true, status: r.status, body });
-      })
-      .catch(e => sendResponse({ ok: false, error: e.message || String(e) }));
-    return true;
-  }
-
-  if (message.action === 'grabYamToken') {
-    const tabId = sender.tab?.id;
-    if (!tabId) { sendResponse({ token: null, error: 'no tab' }); return true; }
-    chrome.scripting.executeScript({
-      target: { tabId },
-      world: 'MAIN',
-      func: () => {
-        const TOKEN_RE = /^[A-Za-z0-9_\-]{30,}$/;
-        const KEY_RE = /token|oauth|access|bearer/i;
-        const looksLikeToken = (v) => typeof v === 'string' && TOKEN_RE.test(v);
-        function deepFind(obj, depth) {
-          if (depth > 8 || !obj || typeof obj !== 'object') return null;
-          for (const key in obj) {
-            try {
-              const val = obj[key];
-              if (looksLikeToken(val) && KEY_RE.test(key)) return val;
-              if (val && typeof val === 'object') {
-                const r = deepFind(val, depth + 1);
-                if (r) return r;
-              }
-            } catch {}
-          }
-          return null;
-        }
-        let token = null, source = '';
-        try {
-          const snaps = window.__STATE_SNAPSHOT__;
-          if (Array.isArray(snaps)) {
-            for (const s of snaps) {
-              const v = deepFind(s, 0);
-              if (v) { token = v; source = '__STATE_SNAPSHOT__'; break; }
-            }
-          } else if (snaps && typeof snaps === 'object') {
-            token = deepFind(snaps, 0);
-            if (token) source = '__STATE_SNAPSHOT__';
-          }
-        } catch {}
-        if (!token) {
-          try {
-            for (let i = 0; i < localStorage.length; i++) {
-              const k = localStorage.key(i);
-              if (!k || !KEY_RE.test(k)) continue;
-              const v = localStorage.getItem(k);
-              if (looksLikeToken(v)) { token = v; source = 'localStorage:' + k; break; }
-              try {
-                const parsed = JSON.parse(v);
-                const r = deepFind(parsed, 0);
-                if (r) { token = r; source = 'localStorage:' + k + ' (json)'; break; }
-              } catch {}
-            }
-          } catch {}
-        }
-        if (!token) {
-          try {
-            for (let i = 0; i < sessionStorage.length; i++) {
-              const k = sessionStorage.key(i);
-              if (!k || !KEY_RE.test(k)) continue;
-              const v = sessionStorage.getItem(k);
-              if (looksLikeToken(v)) { token = v; source = 'sessionStorage:' + k; break; }
-            }
-          } catch {}
-        }
-        return { token, source };
-      },
-    }, (results) => {
-      const result = results?.[0]?.result || { token: null, source: '' };
-      if (result.token) {
-        chrome.storage.local.set({
-          yamToken: result.token,
-          yamTokenSource: result.source,
-          yamTokenAt: Date.now(),
-        });
-      }
-      sendResponse(result);
-    });
-    return true;
-  }
-
-  if (message.action === 'detectUrl') {
-    const detected = globalThis.YMD.registry.detectByUrl(message.url);
-    sendResponse(detected ? {
-      success: true,
-      service: detected.service.name,
-      displayName: detected.service.displayName,
-      type: detected.parsed.type,
-    } : { success: false });
-    return true;
-  }
-
-  if (message.action === 'pasteDownload') {
-    downloadByUrl(message.url).then(r => sendResponse(r)).catch(e => sendResponse({ success: false, error: e.message }));
-    return true;
-  }
+  const handler = HANDLERS[message?.action];
+  if (!handler) return;
+  Promise.resolve(handler(message))
+    .then(sendResponse, (e) => sendResponse({ success: false, error: e.message || String(e), code: e.code }));
+  return true;
 });

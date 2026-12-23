@@ -69,7 +69,7 @@ jobs:
             content.js content.css \
             popup.html popup.js popup.css \
             offscreen.html offscreen.js \
-            lib services inject icons \
+            lib services icons \
             README.md
           echo "out=out/${OUT}" >> "$GITHUB_OUTPUT"
           echo "name=${OUT}" >> "$GITHUB_OUTPUT"
