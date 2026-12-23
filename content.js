@@ -5,6 +5,11 @@
 (function () {
   'use strict';
 
+  // Пока вкладка грузится, скрипт могут подключить дважды: сам браузер и
+  // background после установки. Второй экземпляр качал бы всё ещё раз.
+  if (globalThis.ymdPageReady) return;
+  globalThis.ymdPageReady = true;
+
   const DOWNLOAD_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
   const { registry, utils } = globalThis.YMD;
 
@@ -242,6 +247,8 @@
 
   async function onPageButtonClick(e) {
     e.preventDefault(); e.stopPropagation();
+    // Второй щелчок двойного: кнопка уже стала «Остановить», и он отменял бы скачивание
+    if (e.detail > 1) return;
     const page = currentPage();
     if (!page) return;
     if (job?.key === page.key && utils.isJobActive(job)) {
@@ -263,7 +270,13 @@
   // Без ms «loading» висит до следующего уведомления, остальные — 4 секунды
   function showNotification(text, type, ms) {
     let el = document.getElementById('ymd-notif');
-    if (!el) { el = document.createElement('div'); el.id = 'ymd-notif'; document.body.appendChild(el); }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'ymd-notif';
+      el.title = 'Нажмите, чтобы скрыть';
+      el.addEventListener('click', () => { el.style.display = 'none'; });
+      document.body.appendChild(el);
+    }
     el.textContent = text;
     el.className = 'ymd-notif ymd-notif-' + type;
     el.style.display = 'block';

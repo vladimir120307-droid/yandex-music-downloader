@@ -87,6 +87,8 @@
 
 /* === Кнопка "Скачать альбом/плейлист" === */
 .ymd-page-btn {
+  position: relative;
+  z-index: 1;  /* при прокрутке шапка размывает всё, что под ней */
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -103,6 +105,17 @@
   flex-shrink: 0;
   transition: all 0.2s ease;
   margin: 10px 0 0 12px;
+}
+
+/* В шапке прячется название альбома, оно видно при прокрутке. Длинное название
+   не сжималось и выталкивало кнопку за край — пусть укорачивается многоточием. */
+:has(> .ymd-page-btn) :is([class*="CommonHeader_header"], [class*="CommonHeader_container"], [class*="CommonHeader_leftBlock"], [class*="_root_clamp"]) {
+  min-width: 0;
+}
+
+[class*="CommonHeader"] > .ymd-page-btn {
+  align-self: center;
+  margin-top: 0;
 }
 
 .ymd-page-btn:hover {
@@ -140,8 +153,9 @@
 .ymd-notif {
   position: fixed;
   bottom: 150px;
-  right: 20px;
+  right: 84px;  /* левее плавающей кнопки, чтобы не закрывать её */
   z-index: 9999999;
+  cursor: pointer;
   max-width: 300px;
   padding: 10px 18px;
   border-radius: 12px;

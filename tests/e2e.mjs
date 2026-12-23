@@ -12,6 +12,7 @@
 // загружается через CDP (Extensions.loadUnpacked) в чистый временный профиль.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,9 +83,14 @@ class Browser {
 
     const { id } = await this.send('Extensions.loadUnpacked', { path: EXT_DIR });
     this.extId = id;
+    await this.attachWorker();
+  }
+
+  async attachWorker() {
+    this.worker = null;
     for (let i = 0; i < 50 && !this.worker; i++) {
       const { targetInfos } = await this.send('Target.getTargets');
-      const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${id}/`));
+      const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${this.extId}/`));
       if (!sw) { await sleep(200); continue; }
       this.workerTarget = sw.targetId;
       this.worker = (await this.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true })).sessionId;
@@ -92,6 +98,23 @@ class Browser {
     if (!this.worker) throw new Error('service worker расширения не запустился');
     // Цель появляется раньше, чем выполнится background.js
     await this.waitFor(`typeof HANDLERS === 'object'`);
+  }
+
+  // Как после 30 секунд простоя: браузер остановил расширение
+  async stopWorker() {
+    await this.send('Target.closeTarget', { targetId: this.workerTarget });
+    await sleep(500);
+  }
+
+  // Настоящий щелчок мышью; count = 2 — двойной
+  async click(selector, sessionId, count = 1) {
+    const [x, y] = await this.eval(`(() => { const r = document.querySelector('${selector}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`, sessionId);
+    for (let i = 1; i <= count; i++) {
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await this.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: i }, sessionId);
+      }
+      if (i < count) await sleep(150);
+    }
   }
 
   async waitFor(expression, sessionId, ms = 15000) {
@@ -184,7 +207,8 @@ function assertEqual(actual, expected, what) {
 
 // Подменяет сервисы внутри service worker. tracks: id → что не так с треком:
 // 'busy' — один раз ответит 429, 'gone' — нет прав, 'preview' — только отрывок,
-// 'slow' — отдаётся секунду, 'broken' — всегда 503.
+// 'slow' — отдаётся секунду, 'broken' — всегда 503, 'hang' — сервер молчит,
+// 'captcha' — страница с капчей и кодом 200.
 function mockYandex({ tracks, status = 200 }) {
   globalThis.calls = [];
   YMD.utils.retryDelay = 5;
@@ -210,6 +234,8 @@ function mockYandex({ tracks, status = 200 }) {
     if (id) {
       seen[id] = (seen[id] || 0) + 1;
       if (tracks[id] === 'broken' || (tracks[id] === 'busy' && seen[id] === 1)) return json({}, tracks[id] === 'busy' ? 429 : 503);
+      if (tracks[id] === 'hang') return new Promise(() => {});
+      if (tracks[id] === 'captcha') return new Response('<!doctype html><title>Вы не робот?</title>');
       if (tracks[id] === 'gone') return json({ result: { name: 'no-rights' } }, 403);
       return json({ result: [{ codec: 'mp3', bitrateInKbps: 320, preview: tracks[id] === 'preview', downloadInfoUrl: 'https://info.test/' + id }] });
     }
@@ -228,7 +254,13 @@ function mockYandex({ tracks, status = 200 }) {
 const setupMock = (b, options) => b.eval(`(${mockYandex})(${JSON.stringify(options)}).then(() => true)`);
 const ALBUM_URL = 'https://music.yandex.ru/album/77';
 const getJob = (b) => b.eval(`HANDLERS.getJob()`);
-const jobText = (b) => b.eval(`jobSummary(HANDLERS.getJob()).text`);
+const jobText = (b) => b.eval(`HANDLERS.getJob().then((j) => jobSummary(j).text)`);
+const noBlobsLeft = (b) => b.eval(`(async () => { for (let i = 0; i < 50; i++) {
+  const { count } = await chrome.runtime.sendMessage({ target: 'offscreen', action: 'getBlobCount' });
+  if (!count) return true;
+  await sleep(100);
+} throw new Error('blob: URL не освобождён'); })()`);
+const range = (n, value) => Object.fromEntries(Array.from({ length: n }, (_, i) => [i + 1, value]));
 const waitJobEnd = (b, ms) => b.waitFor(`job && !isJobActive(job)`, undefined, ms);
 
 const ALBUM_PAGE = `<!doctype html><body class="ym-light-theme"><main>
@@ -264,11 +296,43 @@ const CI_TESTS = {
     // downloadAndTag дождался записи на диск, ждать файл не нужно
     assertEqual(b.downloadedFiles(), ['Lossless - Трек.flac'], 'файлы');
     assertEqual(fs.statSync(path.join(b.downloads, 'Lossless - Трек.flac')).size, 16 * 1024 * 1024, 'размер на диске');
-    await b.eval(`(async () => { for (let i = 0; i < 50; i++) {
-      const { count } = await chrome.runtime.sendMessage({ target: 'offscreen', action: 'getBlobCount' });
-      if (!count) return true;
-      await sleep(100);
-    } throw new Error('blob: URL не освобождён'); })()`);
+    await noBlobsLeft(b);
+  },
+
+  async 'другое расширение чистит список загрузок — альбом не виснет, память свободна'(b) {
+    await setupMock(b, { tracks: range(5, 'ok') });
+    // Запись стирают раньше, чем мы успеваем её прочитать
+    await b.eval(`(() => {
+      const search = chrome.downloads.search.bind(chrome.downloads);
+      chrome.downloads.search = async (q) => { await sleep(100); return search(q); };
+      chrome.downloads.onChanged.addListener(({ id, state }) => { if (state?.current === 'complete') chrome.downloads.erase({ id }); });
+      return startJob('${ALBUM_URL}').started; })()`);
+    await waitJobEnd(b, 20000);
+    assertEqual((await getJob(b)).downloaded, 5, await jobText(b));
+    assertEqual(b.downloadedFiles().length, 5, 'файлов');
+    await noBlobsLeft(b);
+  },
+
+  async 'потерянное событие о конце загрузки не останавливает альбом'(b) {
+    await setupMock(b, { tracks: range(2, 'ok') });
+    await b.eval(`(() => { finishWaiters.set = () => {}; return startJob('${ALBUM_URL}').started; })()`);
+    await waitJobEnd(b, 20000);
+    assertEqual([(await getJob(b)).downloaded, b.downloadedFiles().length], [2, 2], 'итог');
+    await noBlobsLeft(b);
+  },
+
+  async 'стёртая недокачанная загрузка — это отмена, а не успех'(b) {
+    const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Length': 1e6 }); res.write(Buffer.alloc(1000)); });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const code = await b.eval(`(async () => {
+        const id = await startDownload('http://127.0.0.1:${server.address().port}/x.mp3', 'x.mp3');
+        setTimeout(() => chrome.downloads.erase({ id }), 500);
+        const item = await waitForDownload(id, 10000);
+        return item?.state === 'interrupted' ? interruptedError(item.error).code : JSON.stringify(item);
+      })()`);
+      assertEqual(code, 'cancelled', 'итог');
+    } finally { server.closeAllConnections(); server.close(); }
   },
 
   async 'сбой при подготовке файла — ошибка, а не пустой файл'(b) {
@@ -285,9 +349,13 @@ const CI_TESTS = {
   },
 
   async 'браузер потерял имя blob-файла — сохраняем заново другим способом (#47)'(b) {
+    // Расширение файла браузер может дописать сам, по типу содержимого
+    const lost = await b.eval(`['C:/Загруженное', 'C:/Загруженное (2).mp3', 'C:/1b2c.mp3', 'C:/Артист - Песня.mp3', 'C:/Артист - Песня (1).mp3', 'C:/Download - Песня.mp3']
+      .map((f) => isNameLost(f, f.includes('Download') ? 'Папка/Download - Песня.mp3' : 'Папка/Артист - Песня.mp3', 'blob:chrome-extension://abc/1b2c'))`);
+    assertEqual(lost, [true, true, true, false, false, false], 'имя потеряно');
     const res = await b.eval(`(async () => {
       const real = waitForDownload;
-      waitForDownload = async (id, ms) => ({ ...await real(id, ms), filename: 'C:/Загруженное' });
+      waitForDownload = async (id, ms) => ({ ...await real(id, ms), filename: 'C:/Загруженное.mp3' });
       const r = await downloadAndTag({ url: (${FAKE_MP3})(0), filename: 'Артист - Песня.mp3' });
       const { ymdDataUrls } = await chrome.storage.local.get('ymdDataUrls');
       await sleep(500);
@@ -321,7 +389,7 @@ const CI_TESTS = {
     await waitJobEnd(b);
     assertEqual(b.downloadedFiles(), [1, 2, 5].map((n) => `Группа - Альбом/0${n} - Артист - Песня ${n}.mp3`), 'файлы');
     const text = await jobText(b);
-    for (const part of ['Скачано 3/5', 'Недоступны на Яндексе: Артист - Песня 3', 'Не получилось: Артист - Песня 4', 'отрывок']) {
+    for (const part of ['Скачано 3/5', 'Недоступны для скачивания: Артист - Песня 3', 'Не получилось: Артист - Песня 4', 'отрывок']) {
       if (!text.includes(part)) throw new Error(`в итоге нет «${part}»: ${text}`);
     }
     assertEqual(await b.eval(`chrome.action.getBadgeText({})`), '!', 'значок');
@@ -342,11 +410,67 @@ const CI_TESTS = {
   },
 
   async 'сеть пропала — альбом не пытается бесконечно'(b) {
-    await setupMock(b, { tracks: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [i + 1, 'broken'])) });
+    await setupMock(b, { tracks: range(30, 'broken') });
     await b.eval(`startJob('${ALBUM_URL}').started`);
     await waitJobEnd(b);
     const job = await getJob(b);
     assertEqual([job.status, job.code, job.current], ['error', 'temp', 5], 'итог');
+  },
+
+  async 'недоступные треки подряд не обрывают альбом'(b) {
+    // Четыре без прав, потом разовый сбой: остальные всё равно качаем
+    await setupMock(b, { tracks: { 1: 'gone', 2: 'gone', 3: 'gone', 4: 'gone', 5: 'broken', 6: 'ok', 7: 'ok' } });
+    await b.eval(`startJob('${ALBUM_URL}').started`);
+    await waitJobEnd(b);
+    let job = await getJob(b);
+    assertEqual([job.status, job.downloaded, job.failed.length], ['done', 2, 5], 'Яндекс');
+
+    // На SoundCloud отрывок — свойство трека, а не аккаунта
+    await b.eval(`(() => { const s = YMD.registry.get('soundcloud');
+      s.listTracks = async () => Array.from({ length: 6 }, (_, i) => ({ id: i, title: 'T' + i, artist: 'A', transcodings: [{ snipped: true }] }));
+      return startJob('https://soundcloud.com/a/sets/b').started; })()`);
+    await waitJobEnd(b);
+    job = await getJob(b);
+    assertEqual([job.status, job.current, job.failed.map((f) => f.code)], ['done', 6, Array(6).fill('snippet')], 'SoundCloud');
+  },
+
+  async 'капча вместо ответа останавливает альбом сразу'(b) {
+    await setupMock(b, { tracks: range(5, 'captcha') });
+    await b.eval(`startJob('${ALBUM_URL}').started`);
+    await waitJobEnd(b);
+    const job = await getJob(b);
+    assertEqual([job.status, job.code], ['error', 'blocked'], 'итог');
+    assertEqual(await b.eval(`calls.filter((u) => u.includes('/download-info')).length`), 1, 'запросов');
+  },
+
+  async 'остановка срабатывает, даже если сервер молчит'(b) {
+    await setupMock(b, { tracks: range(5, 'hang') });
+    await b.eval(`startJob('${ALBUM_URL}').started`);
+    await b.waitFor(`calls.some((u) => u.includes('/download-info'))`);
+    await b.eval(`HANDLERS.stopJob()`);
+    await waitJobEnd(b, 1000);
+    assertEqual((await getJob(b)).status, 'stopped', 'состояние');
+    // Список треков тоже может зависнуть
+    await b.eval(`(() => { globalThis.fetch = () => new Promise(() => {}); return startJob('${ALBUM_URL}').started; })()`);
+    await b.eval(`HANDLERS.stopJob()`);
+    await waitJobEnd(b, 1000);
+    assertEqual((await getJob(b)).status, 'stopped', 'состояние при чтении списка');
+  },
+
+  async 'итог скачивания переживает сон расширения'(b) {
+    await setupMock(b, { tracks: { 1: 'ok', 2: 'gone' } });
+    await b.eval(`chrome.storage.local.set({ ymdUpdate: { checkedAt: Date.now(), version: '99.1.2', url: 'https://example.com/new.zip' } }).then(() => startJob('${ALBUM_URL}').started)`);
+    await waitJobEnd(b);
+    await b.stopWorker();
+    await b.openPage(ALBUM_URL, ALBUM_PAGE);  // страница будит расширение
+    await b.attachWorker();
+    await sleep(700);
+    assertEqual(await b.eval(`chrome.action.getBadgeText({})`), '!', 'значок (есть новая версия, но итог важнее)');
+    await b.stopWorker();
+    const { sessionId } = await b.openPopup();
+    await b.waitFor(`document.getElementById('status').textContent.startsWith('Скачано 1/2')`, sessionId);
+    await b.attachWorker();
+    assertEqual(await b.eval(`sleep(300).then(() => chrome.action.getBadgeText({}))`), 'NEW', 'значок после просмотра итога');
   },
 
   async 'попап помнит скачивание, не даёт запустить второе и умеет остановить'(b) {
@@ -375,8 +499,7 @@ const CI_TESTS = {
   async 'прерванное скачивание не висит вечно'(b) {
     // Браузер остановил service worker посреди альбома, при открытии попапа он запустится заново
     await b.eval(`chrome.storage.session.set({ ymdJob: { key: 'k', label: 'Альбом', status: 'running', current: 3, total: 9, downloaded: 2, failed: [] } }).then(() => true)`);
-    await b.send('Target.closeTarget', { targetId: b.workerTarget });
-    await sleep(500);
+    await b.stopWorker();
     const { sessionId } = await b.openPopup();
     await b.waitFor(`document.getElementById('status').textContent.startsWith('Скачивание прервалось: скачано 2 из 9')`, sessionId);
     assertEqual(await b.eval(`document.getElementById('paste-btn').disabled`, sessionId), false, 'кнопка заблокирована');
@@ -418,6 +541,55 @@ const CI_TESTS = {
     await waitJobEnd(b);
     await b.waitFor(`${button} === 'Скачать альбом' && document.getElementById('ymd-notif').textContent === '✓ Скачано 5/5'`, sessionId);
     assertEqual(b.downloadedFiles().filter((f) => f.startsWith('Группа - Альбом/')).length, 5, 'треков альбома');
+  },
+
+  async 'двойной щелчок по «Скачать альбом» не отменяет скачивание'(b) {
+    await setupMock(b, { tracks: range(3, 'ok') });
+    const { sessionId } = await b.openPage(ALBUM_URL, ALBUM_PAGE);
+    await b.waitFor(`document.querySelector('.ymd-page-btn')`, sessionId);
+    await b.click('.ymd-page-btn', sessionId, 2);
+    await b.waitFor(`job`);
+    await waitJobEnd(b);
+    assertEqual([(await getJob(b)).status, b.downloadedFiles().length], ['done', 3], 'итог');
+    // Уведомление не закрывает плавающую кнопку и прячется по щелчку
+    const overlap = await b.eval(`(() => { const n = document.getElementById('ymd-notif'); n.textContent = 'длинный текст '.repeat(40); n.style.display = 'block';
+      const f = document.getElementById('ymd-fab').getBoundingClientRect(); return document.elementFromPoint(f.x + 24, f.y + 24)?.closest('button')?.id; })()`, sessionId);
+    assertEqual(overlap, 'ymd-fab', 'над плавающей кнопкой');
+    await b.click('#ymd-notif', sessionId);
+    assertEqual(await b.eval(`document.getElementById('ymd-notif').style.display`, sessionId), 'none', 'уведомление после щелчка');
+  },
+
+  async 'скрипт, подключённый дважды, качает один раз'(b) {
+    await setupMock(b, { tracks: { 2: 'ok' } });
+    const { sessionId } = await b.openPage(ALBUM_URL, ALBUM_PAGE);
+    await b.waitFor(`document.getElementById('ymd-fab')`, sessionId);
+    await b.eval(`(async () => { const [tab] = await chrome.tabs.query({ url: YANDEX_PAGES });
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: chrome.runtime.getManifest().content_scripts[0].js });
+      await chrome.tabs.sendMessage(tab.id, { action: 'dlCurrentTrack' }); return sleep(1500).then(() => true); })()`);
+    assertEqual(b.downloadedFiles(), ['Артист - Песня 2.mp3'], 'файлы');
+  },
+
+  async 'папки альбомов: название важнее списка артистов'(b) {
+    const five = 'Герберт фон Караян, Антонио Вивальди, Антонин Дворжак, Бела Барток, Шарль Гуно';
+    const path = (type, title, artist) => b.eval(`YMD.utils.safePath(YMD.utils.batchPath('A - T.mp3', { trackNum: 1 }, 0, 9, ${JSON.stringify({ type, title, artist })}), 'mp3')`);
+    const [a, c] = [await path('album', 'Симфония № 5', five), await path('album', 'Симфония № 9', five)];
+    if (!/^Герберт фон Караян, .* и др\. - Симфония № 5\/01 - A - T\.mp3$/.test(a) || a === c) throw new Error(a + ' и ' + c);
+    assertEqual(await path('album', '', 'Артист'), 'Артист/01 - A - T.mp3', 'без названия альбома');
+    assertEqual(await path('playlist', 'Name.local'), 'Name_local/01 - A - T.mp3', 'окончание, которое Chrome отвергает');
+    assertEqual(await path('playlist', 'Vol. 2'), 'Vol. 2/01 - A - T.mp3', 'обычная точка');
+  },
+
+  async 'Bandcamp: у лейбла находим все релизы'(b) {
+    const opened = await b.eval(`(async () => { const pages = [];
+      const items = JSON.stringify([{ page_url: '/album/third' }]).replace(/"/g, '&quot;');
+      globalThis.fetch = async (url) => { if (url.endsWith('/music')) return new Response(
+        '<a href="https://burial.bandcamp.com/album/first?label=1&amp;tab=music"></a><a href="/track/second"></a><a href="/album/x?action=buy"></a><ol data-client-items="' + items + '">');
+        if (url.includes('bandcamp.com')) pages.push(url);
+        return new Response('', { status: 404 }); };
+      YMD.utils.sleep = () => Promise.resolve();
+      const t = await YMD.registry.get('bandcamp').listTracks({ type: 'discography', url: 'https://label.bandcamp.com/music' });
+      return [...pages, t.skippedNote]; })()`);
+    assertEqual(opened, ['https://burial.bandcamp.com/album/first', 'https://label.bandcamp.com/track/second', 'https://label.bandcamp.com/album/third', 'Релизов не открылось: 3.'], 'открытые страницы');
   },
 
   async 'токен берём только с Яндекс Музыки'(b) {

@@ -105,9 +105,10 @@
   async function getAudioUrl(track) {
     const all = track.transcodings || [];
     if (!all.length) throw fail('norights', 'SoundCloud не отдаёт этот трек');
-    // snipped — 30-секундный отрывок, за полный трек его не выдаём
+    // snipped — 30-секундный отрывок, за полный трек его не выдаём. Это свойство
+    // трека, а не аккаунта: соседние в плейлисте могут быть полными.
     const full = all.filter(t => !t.snipped);
-    if (!full.length) throw fail('preview', 'SoundCloud отдаёт только 30-секундный отрывок этого трека');
+    if (!full.length) throw fail('snippet', 'SoundCloud отдаёт только 30-секундный отрывок этого трека');
 
     const isMp3 = (t) => /^audio\/mpeg/.test(t.format?.mime_type || '');
     const isMp4 = (t) => /^audio\/mp4/.test(t.format?.mime_type || '');

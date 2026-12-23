@@ -90,9 +90,10 @@
   }
 
   // Ссылки на релизы лежат в двух местах: первые 16 в разметке, остальные —
-  // в data-client-items. У лейблов они ведут на поддомены исполнителей.
+  // в data-client-items. У лейблов они ведут на поддомены исполнителей и
+  // заканчиваются на ?label=….
   function releaseLinks(html, pageUrl) {
-    const raw = [...html.matchAll(/href="([^"#?]*\/(?:album|track)\/[^"#?]+)"/g)].map(m => decodeHtmlEntities(m[1]));
+    const raw = [...html.matchAll(/href="([^"#?]*\/(?:album|track)\/[^"#?]+)(?:\?label=[^"]*)?"/g)].map(m => decodeHtmlEntities(m[1]));
     const items = html.match(/data-client-items="([^"]+)"/);
     if (items) {
       try { raw.push(...JSON.parse(decodeHtmlEntities(items[1])).map(i => i.page_url).filter(Boolean)); } catch {}

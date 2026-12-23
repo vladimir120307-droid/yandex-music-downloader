@@ -19,9 +19,6 @@ const { fail, sleep, STOP_CODES, RETRY_CODES, isJobActive, jobSummary } = global
 // Адреса Яндекс Музыки — те же, на которых работают кнопки
 const YANDEX_PAGES = chrome.runtime.getManifest().content_scripts[0].matches;
 
-// Раз в сутки смотрим, не вышла ли новая версия (сам браузер её не поставит)
-globalThis.YMD.update.check().catch(() => {});
-
 // После установки кнопки должны появиться и в уже открытых вкладках. При
 // обновлении с версий до 3.15 в них ещё работает старый скрипт, он мешал бы
 // новому — там попап подскажет обновить страницу.
@@ -57,7 +54,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, { url }) => {
   if (yamToken === token) return;
   await chrome.storage.local.set({ yamToken: token, yamTokenSource: 'oauth-redirect', yamTokenAt: Date.now() });
   setBadge('✓', '#4caf50');
-  setTimeout(() => { if (!isJobActive(job)) resetBadge(); }, 6000);
+  setTimeout(showJobBadge, 6000);
 });
 
 // ═══════════════════════════════════════
@@ -128,36 +125,73 @@ async function startDownload(url, filename, saveAs) {
 }
 
 const finishWaiters = new Map();  // downloadId → resolve
+const blobUrls = new Map();       // downloadId → blob: URL, который пора освободить
+
+function take(map, id) {
+  const value = map.get(id);
+  map.delete(id);
+  return value;
+}
+
+function releaseBlobOf(id) {
+  const url = take(blobUrls, id);
+  if (url) releaseBlobUrl(url);
+  return !!url;
+}
 
 // Один постоянный слушатель: он сработает, даже если service worker успели
 // остановить, пока человек выбирал папку. Раньше память после этого не
 // освобождалась до закрытия браузера.
-chrome.downloads.onChanged.addListener(async ({ id, state }) => {
+chrome.downloads.onChanged.addListener(async ({ id, state, error }) => {
   if (state?.current !== 'complete' && state?.current !== 'interrupted') return;
-  const [item] = await chrome.downloads.search({ id });
+  // Итог берём из самого события: другое расширение («чистый список загрузок»)
+  // может стереть запись раньше, чем мы её прочитаем.
+  const finish = take(finishWaiters, id);
+  const released = releaseBlobOf(id);
+  const [item] = await chrome.downloads.search({ id }).catch(() => []);
+  finish?.(item || { state: state.current, error: error?.current });
   if (!item) return;
-  finishWaiters.get(id)?.(item);
-  if (item.url.startsWith('blob:' + chrome.runtime.getURL(''))) releaseBlobUrl(item.url);
+  if (!released && item.url.startsWith('blob:' + chrome.runtime.getURL(''))) releaseBlobUrl(item.url);
   // data: URL живёт в памяти браузера, пока запись есть в списке загрузок.
   // Файл при этом остаётся на месте.
   if (item.url.startsWith('data:') && item.byExtensionId === chrome.runtime.id) chrome.downloads.erase({ id });
 });
 
+// Незаконченную загрузку стёрли из списка — файла не будет
+chrome.downloads.onErased.addListener((id) => {
+  take(finishWaiters, id)?.({ state: 'interrupted', error: 'USER_CANCELED' });
+  releaseBlobOf(id);
+});
+
 // Ждём, пока файл действительно окажется на диске: диск мог кончиться, запись
-// могла быть запрещена, а раньше это считалось успехом.
+// могла быть запрещена, а раньше это считалось успехом. null — итог неизвестен.
 function waitForDownload(id, ms) {
   return new Promise((resolve) => {
     const finish = (item) => {
       clearTimeout(timer);
+      clearInterval(poll);
       finishWaiters.delete(id);
+      if (item) releaseBlobOf(id);
       resolve(item || null);
     };
-    const timer = setTimeout(finish, ms);
-    finishWaiters.set(id, finish);
-    chrome.downloads.search({ id }).then(([item]) => {
+    const check = async () => {
+      const [item] = await chrome.downloads.search({ id });
       if (item && item.state !== 'in_progress') finish(item);
-    });
+    };
+    const timer = setTimeout(finish, ms);
+    // Если событие потеряется, альбом не должен стоять три минуты на готовом файле
+    const poll = setInterval(check, 5000);
+    finishWaiters.set(id, finish);
+    check();
   });
+}
+
+// Вместо нашего имени — номер blob-ссылки, «Загруженное» или «Без названия»
+function isNameLost(file, path, url) {
+  const name = file.split(/[\\/]/).pop();
+  if (!/\.(mp3|flac|m4a|aac|opus)$/i.test(name)) return true;
+  const generic = name.startsWith(url.split('/').pop()) || /^(загруженн|без названия|download|unnamed|untitled)/i.test(name);
+  return generic && !name.startsWith(path.split('/').pop().slice(0, 12));
 }
 
 function interruptedError(reason) {
@@ -446,12 +480,13 @@ async function saveBytes(bytes, mime, path, saveAs) {
     if (via === 'offscreen-blob') releaseBlobUrl(url);
     throw e;
   }
+  if (via === 'offscreen-blob') blobUrls.set(downloadId, url);
   // В окне «Сохранить как» человек может думать сколько угодно
   if (saveAs) return { downloadId, via, blobError };
 
   const item = await waitForDownload(downloadId, 3 * 60 * 1000);
   if (item?.state === 'interrupted') throw interruptedError(item.error);
-  const misnamed = via === 'offscreen-blob' && !!item && !/\.(mp3|flac|m4a|aac|opus)$/i.test(item.filename);
+  const misnamed = via === 'offscreen-blob' && !!item?.filename && isNameLost(item.filename, path, url);
   return { downloadId, via, blobError, misnamed };
 }
 
@@ -472,11 +507,26 @@ function getPrefs() {
   return chrome.storage.local.get(['saveAs', 'yamFlacNative', 'yamLyrics', 'batchFolders']);
 }
 
-// toPath — во что превратить имя файла (для альбома — папка и номер)
-async function downloadTrack(service, track, prefs, { signal, saveAs, toPath } = {}) {
+// Кнопка «Остановить» срабатывает сразу, даже если сервер молчит и запрос висит
+function untilStopped(promise, signal) {
+  if (!signal) return promise;
+  return Promise.race([promise, new Promise((_, reject) => {
+    const stop = () => reject(fail('stopped', 'Остановлено'));
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  })]);
+}
+
+async function prepareTrack(service, track, prefs) {
   const source = await service.getAudioUrl(track);
   try { await service.enrichTrack?.(track); } catch (e) { console.warn('[YMD] метаданные:', e.message); }
   if (prefs.yamLyrics && service.fetchLyrics && !track.lyrics) track.lyrics = await service.fetchLyrics(track.trackId);
+  return source;
+}
+
+// toPath — во что превратить имя файла (для альбома — папка и номер)
+async function downloadTrack(service, track, prefs, { signal, saveAs, toPath } = {}) {
+  const source = await untilStopped(prepareTrack(service, track, prefs), signal);
   const filename = service.getFilename(track);
   return downloadAndTag({
     ...source,
@@ -515,11 +565,29 @@ let jobAbort = null;
 
 // Браузер мог остановить расширение посреди альбома. В памяти следов нет, а
 // для людей скачивание так и висело бы «в процессе».
-chrome.storage.session.get('ymdJob').then(({ ymdJob }) => {
+const jobRestored = chrome.storage.session.get('ymdJob').then(({ ymdJob }) => {
   if (job || !ymdJob) return;
   job = isJobActive(ymdJob) ? { ...ymdJob, status: 'interrupted' } : ymdJob;
   if (job !== ymdJob) updateJob({});
 });
+
+// Раз в сутки смотрим, не вышла ли новая версия (сам браузер её не поставит).
+// «NEW» не должен затирать на значке итог скачивания, которого ещё не видели.
+jobRestored.then(() => globalThis.YMD.update.check())
+  .then(() => { if (job && !job.seen) showJobBadge(); })
+  .catch(() => {});
+
+// Ход скачивания, потом итог — он останется, пока человек не откроет попап
+function showJobBadge() {
+  if (isJobActive(job)) {
+    if (job.status === 'running' && job.total > 1) setBadge(String(job.current), '#ffdb4d');
+  } else if (!job || job.seen || job.status === 'stopped') {
+    resetBadge();
+  } else {
+    const ok = jobSummary(job).type !== 'error';
+    setBadge(ok ? '✓' : '!', ok ? '#4caf50' : '#f44336');
+  }
+}
 
 function updateJob(patch) {
   Object.assign(job, patch);
@@ -531,13 +599,7 @@ function updateJob(patch) {
     for (const tab of tabs) chrome.tabs.sendMessage(tab.id, message).catch(() => {});
   });
 
-  if (job.status === 'running' && job.total > 1) setBadge(String(job.current), '#ffdb4d');
-  else if (!isJobActive(job) && !job.seen) {
-    // Останется на значке, пока человек не откроет попап
-    const ok = jobSummary(snapshot).type !== 'error';
-    if (job.status !== 'stopped') setBadge(ok ? '✓' : '!', ok ? '#4caf50' : '#f44336');
-    else resetBadge();
-  }
+  showJobBadge();
   return snapshot;
 }
 
@@ -565,8 +627,13 @@ function startJob(url) {
   return { started: true, job, promise };
 }
 
+// Причина, общая для всех треков: сеть, диск, аккаунт без Плюса, отменённые
+// окна сохранения. Несколько таких сбоев подряд — дальше будет то же самое.
+const SHARED_CODES = new Set(['net', 'temp', 'disk', 'preview', 'cancelled']);
+
 async function runJob({ service, parsed }, signal) {
-  const tracks = await service.listTracks(parsed, { signal, onProgress: (title) => updateJob({ title }) });
+  const onProgress = (title) => { if (!signal.aborted) updateJob({ title }); };
+  const tracks = await untilStopped(service.listTracks(parsed, { signal, onProgress }), signal);
   if (!tracks.length) throw fail('norights', tracks.skippedNote || 'Здесь нет треков, которые можно скачать');
   const prefs = await getPrefs();
   const isBatch = tracks.length > 1;
@@ -578,10 +645,10 @@ async function runJob({ service, parsed }, signal) {
   });
 
   let fatal = null;
-  let streak = 0;  // сбоев подряд: без сети 500 треков «качались» бы часами
 
   const run = async (items, repeat) => {
     const again = [];
+    let streak = 0;  // сбоев подряд: без сети 500 треков «качались» бы часами
     for (const { track, index } of items) {
       if (fatal || signal.aborted) break;
       updateJob({ title: (repeat ? 'Ещё раз: ' : '') + nameOf(track), ...(repeat ? {} : { current: index + 1 }) });
@@ -603,8 +670,9 @@ async function runJob({ service, parsed }, signal) {
       } catch (e) {
         if (signal.aborted) break;
         console.warn('[YMD] трек не скачан:', nameOf(track), e);
-        streak++;
-        if (STOP_CODES.has(e.code) || (streak >= 5 && ['net', 'temp', 'disk', 'preview'].includes(e.code))) fatal = e;
+        // «Нет прав на трек» — тоже ответ: значит, связь есть
+        streak = SHARED_CODES.has(e.code) ? streak + 1 : 0;
+        if (STOP_CODES.has(e.code) || streak >= 5) fatal = e;
         else if (!repeat && RETRY_CODES.has(e.code)) again.push({ track, index });
         else job.failed.push({ title: nameOf(track), error: e.message || String(e), code: e.code });
       }
@@ -657,10 +725,15 @@ const HANDLERS = {
     const { promise, ...res } = startJob(url);
     return res;
   },
-  getJob: () => (job ? { ...job, failedCount: job.failedCount ?? job.failed.length } : null),
+  // Расширение могло только что проснуться и ещё не вспомнить, что качало
+  async getJob() {
+    await jobRestored;
+    return job && { ...job, failedCount: job.failedCount ?? job.failed.length };
+  },
   stopJob() { jobAbort?.abort(); return true; },
   // Итог увидели в попапе: больше не показываем
-  jobSeen() {
+  async jobSeen() {
+    await jobRestored;
     if (job && !isJobActive(job)) {
       job.seen = true;
       chrome.storage.session.set({ ymdJob: { ...job, failed: job.failed.slice(0, 50) } });

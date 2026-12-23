@@ -114,7 +114,7 @@
       `&sign=${encodeURIComponent(sign)}`;
     const resp = await fetchRetry(url, { headers: authHeaders(token) });
     if (!resp.ok) throw await apiError(resp, token, '/get-file-info');
-    const data = await resp.json();
+    const data = await readJson(resp);
     const info = (data.result && data.result.downloadInfo) || data.downloadInfo || data.result || data;
     return info;
   }
@@ -158,6 +158,24 @@
     return h;
   }
 
+  function isCaptcha(resp, body) {
+    return !!resp.headers.get('x-yandex-captcha') || /^\s*<(!doctype|html)/i.test(body);
+  }
+
+  function blocked() {
+    return fail('blocked', 'Яндекс временно ограничил запросы. Подождите 10–15 минут и попробуйте снова');
+  }
+
+  // Капча может прийти и с кодом 200
+  async function readJson(resp) {
+    const body = await resp.text().catch(() => {
+      throw fail('net', 'Соединение с Яндексом оборвалось. Попробуйте ещё раз');
+    });
+    try { return JSON.parse(body); } catch { /* не JSON */ }
+    console.warn('[YMD] неожиданный ответ:', body.slice(0, 300));
+    throw isCaptcha(resp, body) ? blocked() : fail('temp', 'Яндекс прислал непонятный ответ, попробуйте через минуту');
+  }
+
   // Ответ с ошибкой → понятный текст и code (см. lib/core.js). Технические
   // подробности остаются в консоли.
   async function apiError(resp, token, path) {
@@ -172,9 +190,7 @@
     if (resp.status === 451) {
       return fail('geo', 'Яндекс Музыка недоступна из вашей страны. Если включён VPN, выключите его');
     }
-    if (resp.headers.get('x-yandex-captcha') || /^\s*<(!doctype|html)/i.test(body)) {
-      return fail('blocked', 'Яндекс временно ограничил запросы. Подождите 10–15 минут и попробуйте снова');
-    }
+    if (isCaptcha(resp, body)) return blocked();
     if (resp.status === 429 || resp.status >= 500) {
       return fail('temp', 'Яндекс временно не отвечает, попробуйте через минуту');
     }
@@ -196,8 +212,13 @@
   async function apiGet(path, token) {
     const resp = await fetchRetry(API_BASE + path, { headers: authHeaders(token) });
     if (!resp.ok) throw await apiError(resp, token, path.split('?')[0]);
-    const data = await resp.json();
+    const data = await readJson(resp);
     return data.result !== undefined ? data.result : data;
+  }
+
+  // «Remix», «Live», «Deluxe» — без них разные треки и альбомы получали одно имя
+  function fullTitle({ title, version }) {
+    return version && !(title || '').includes(version) ? `${title} (${version})` : (title || '');
   }
 
   function shapeTrack(t, defaultAlbumId) {
@@ -208,8 +229,7 @@
     return {
       trackId: String(t.id || t.realId || ''),
       albumId: String(album.id || defaultAlbumId || ''),
-      // «Remix», «Live», «Radio Edit» — без них разные треки получали одно имя
-      title: t.version && !(t.title || '').includes(t.version) ? `${t.title} (${t.version})` : (t.title || ''),
+      title: fullTitle(t),
       // У подкаст-эпизодов artists пустой — подставляем название шоу
       artist: (t.artists || []).map(a => a.name).filter(Boolean).join(', ') || album.title || '',
       album: album.title || '',
@@ -236,7 +256,7 @@
     }));
     out.collection = {
       type: 'album',
-      title: data.title || '',
+      title: fullTitle(data),
       artist: (data.artists || []).map(a => a.name).filter(Boolean).join(', '),
       discs: volumes.length,
     };
