@@ -260,6 +260,8 @@ const noBlobsLeft = (b) => b.eval(`(async () => { for (let i = 0; i < 50; i++) {
   if (!count) return true;
   await sleep(100);
 } throw new Error('blob: URL не освобождён'); })()`);
+// Проверка обновлений на старте могла ещё не закончиться, и её ответ затёр бы наш
+const updateChecked = (b) => b.eval(`(async () => { while (!(await chrome.storage.local.get('ymdUpdate')).ymdUpdate) await sleep(50); return true; })()`);
 const range = (n, value) => Object.fromEntries(Array.from({ length: n }, (_, i) => [i + 1, value]));
 const waitJobEnd = (b, ms) => b.waitFor(`job && !isJobActive(job)`, undefined, ms);
 
@@ -458,6 +460,7 @@ const CI_TESTS = {
   },
 
   async 'итог скачивания переживает сон расширения'(b) {
+    await updateChecked(b);
     await setupMock(b, { tracks: { 1: 'ok', 2: 'gone' } });
     await b.eval(`chrome.storage.local.set({ ymdUpdate: { checkedAt: Date.now(), version: '99.1.2', url: 'https://example.com/new.zip' } }).then(() => startJob('${ALBUM_URL}').started)`);
     await waitJobEnd(b);
@@ -662,6 +665,7 @@ const CI_TESTS = {
     const badge = () => b.eval(`chrome.action.getBadgeText({})`);
 
     // Новой версии нет — баннер скрыт
+    await updateChecked(b);
     await setUpdate(MANIFEST.version);
     let popup = await b.openPopup();
     let st = await read(popup.sessionId);
