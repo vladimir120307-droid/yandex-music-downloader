@@ -116,6 +116,10 @@ const expectedNames = new Map();  // url -> filename
 function rememberName(url, name) {
   if (!url || !name) return;
   expectedNames.set(url, name);
+  // Для data: URL (если он вообще используется) не держим огромную строку вечно
+  if (url.startsWith('data:')) {
+    setTimeout(() => expectedNames.delete(url), 60 * 1000);
+  }
   // Если событие так и не пришло (загрузка отклонена), не копим записи вечно
   while (expectedNames.size > 30) expectedNames.delete(expectedNames.keys().next().value);
 }
@@ -289,32 +293,48 @@ async function downloadAndTag(opts) {
     }
   }
 
+  // Обложка уже вшита — освобождаем ссылку
+  coverBytes = null;
+
   // Имя файла: подстраховка на случай пустого/слишком длинного (Windows ~255).
   opts.filename = safeFilename(opts.filename, realContainer);
   debug.filename = opts.filename;
   const mime = mimeForContainer(realContainer);
+  const size = bytes.length;
 
-  // ПУТЬ 1 (основной): data: URL. Здесь filename применяется надёжно во всех
-  // Chromium-браузерах. Blob-URL из offscreen некоторые сборки (Я.Браузер)
-  // сохраняют как «Загруженное» без расширения — см. issue #47.
-  try {
-    const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
-    const id = await startDownload(dataUrl, opts.filename, opts.saveAs);
-    debug.via = 'data-url';
-    return { ok: true, downloadId: id, size: bytes.length, debug };
-  } catch (e) {
-    console.warn('[YMD] data URL failed, fallback to offscreen blob:', e.message);
-    debug.dataUrlError = e.message;
+  // В Яндекс.Браузере blob: URL из offscreen иногда сохранялся как «Загруженное»
+  // (issue #47), поэтому для небольших файлов там оставляем data: URL.
+  // В Chrome и для любых крупных файлов (> 8 МБ) всегда используем blob: URL
+  // через offscreen — передача больших data: URL в chrome.downloads.download
+  // забивает память Browser Process и роняет браузер (issue #80).
+  const isYaBrowser = typeof navigator !== 'undefined' && /\bYaBrowser\b/i.test(navigator.userAgent || '');
+  const preferDataUrl = isYaBrowser && size <= 8 * 1024 * 1024;
+
+  if (!preferDataUrl) {
+    let blobId = null;
+    try {
+      blobId = 'ymd-' + (++blobCounter);
+      const url = await makeBlobUrlViaOffscreen(blobId, bytes, mime);
+      bytes = null;  // буфер уже передан (transfer), отпускаем ссылку
+      const id = await startDownload(url, opts.filename, opts.saveAs);
+      revokeBlobUrlLater(blobId, id);
+      debug.via = 'offscreen-blob';
+      return { ok: true, downloadId: id, size, debug };
+    } catch (e) {
+      if (blobId) revokeBlobUrl(blobId);
+      console.warn('[YMD] offscreen blob failed:', e.message);
+      debug.blobError = e.message;
+      // Если буфер уже был отчуждён или файл слишком большой — data: URL не поможет
+      if (!bytes || size > 15 * 1024 * 1024) throw e;
+    }
   }
 
-  // ПУТЬ 2 (фолбэк): blob через offscreen — на случай если файл слишком
-  // большой для data: URL.
-  const blobId = 'ymd-' + (++blobCounter);
-  const url = await makeBlobUrlViaOffscreen(blobId, bytes, mime);
-  const id = await startDownload(url, opts.filename, opts.saveAs);
-  revokeBlobUrlLater(blobId, id);
-  debug.via = 'offscreen-blob';
-  return { ok: true, downloadId: id, size: bytes.length, debug };
+  // ПУТЬ 2: data: URL (для небольших файлов в Я.Браузере или если offscreen недоступен).
+  const dataUrl = `data:${mime};base64,${bytesToBase64(bytes)}`;
+  bytes = null;
+  const id = await startDownload(dataUrl, opts.filename, opts.saveAs);
+  debug.via = 'data-url';
+  return { ok: true, downloadId: id, size, debug };
 }
 
 // base64 из байтов чанками (String.fromCharCode.apply падает на больших массивах)
@@ -382,22 +402,60 @@ async function ensureOffscreen() {
   }
 }
 
+async function findOffscreenClient() {
+  const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+  const list = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
+  return list.find(c => c.url === offscreenUrl) || null;
+}
+
 async function makeBlobUrlViaOffscreen(id, bytes, mime) {
   if (!chrome.offscreen) throw new Error('offscreen API недоступен');
   await ensureOffscreen();
-  const resp = await chrome.runtime.sendMessage({
-    target: 'offscreen', action: 'makeBlobUrl', id, bytes, mime,
+  let client = await findOffscreenClient();
+  if (!client) {
+    await new Promise(r => setTimeout(r, 100));
+    client = await findOffscreenClient();
+  }
+  if (!client) throw new Error('offscreen client не найден');
+
+  // Передаём ArrayBuffer с zero-copy transfer (без JSON-сериализации sendMessage).
+  const buffer = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+    ? bytes.buffer
+    : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+
+  return new Promise((resolve, reject) => {
+    const ch = new MessageChannel();
+    const timer = setTimeout(() => {
+      ch.port1.onmessage = null;
+      reject(new Error('offscreen makeBlobUrl timeout'));
+    }, 15000);
+    ch.port1.onmessage = (event) => {
+      clearTimeout(timer);
+      ch.port1.onmessage = null;
+      const resp = event.data;
+      if (!resp || !resp.ok) reject(new Error(resp?.error || 'makeBlobUrl failed'));
+      else resolve(resp.url);
+    };
+    client.postMessage(
+      { target: 'offscreen', action: 'makeBlobUrl', id, buffer, mime },
+      [buffer, ch.port2]
+    );
   });
-  if (!resp || !resp.ok) throw new Error(resp?.error || 'makeBlobUrl failed');
-  return resp.url;
+}
+
+function revokeBlobUrl(id) {
+  chrome.runtime.sendMessage({ target: 'offscreen', action: 'revokeBlobUrl', id }).catch(() => {});
 }
 
 function revokeBlobUrlLater(id, downloadId) {
   let done = false;
+  let timer = null;
   const cleanup = () => {
-    if (done) return; done = true;
+    if (done) return;
+    done = true;
+    if (timer) clearTimeout(timer);
     chrome.downloads.onChanged.removeListener(onChanged);
-    chrome.runtime.sendMessage({ target: 'offscreen', action: 'revokeBlobUrl', id }).catch(() => {});
+    revokeBlobUrl(id);
   };
   const onChanged = (delta) => {
     if (delta.id === downloadId && delta.state &&
@@ -406,8 +464,13 @@ function revokeBlobUrlLater(id, downloadId) {
     }
   };
   chrome.downloads.onChanged.addListener(onChanged);
-  // Страховка: revoke + снять listener через 5 минут в любом случае
-  setTimeout(cleanup, 5 * 60 * 1000);
+  // Локальный blob: часто успевает завершиться раньше, чем мы подписались на onChanged
+  chrome.downloads.search({ id: downloadId }, (items) => {
+    const st = items && items[0] && items[0].state;
+    if (st === 'complete' || st === 'interrupted') cleanup();
+  });
+  // Страховка: revoke + снять listener через 2 минуты в любом случае
+  timer = setTimeout(cleanup, 2 * 60 * 1000);
 }
 
 // Определение реального аудио-контейнера по магическим байтам.

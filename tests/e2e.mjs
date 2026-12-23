@@ -155,6 +155,31 @@ const CI_TESTS = {
     assertEqual(await b.waitForFiles(3), ['Альбом/01 - Песня 1.mp3', 'Альбом/02 - Песня 2.mp3', 'Альбом/03 - Песня 3.mp3'], 'файлы');
   },
 
+  async 'большие файлы идут через offscreen blob и освобождают память (#80)'(b) {
+    // 16 МБ фейковый FLAC (заголовок fLaC): раньше шёл через огромный data: URL
+    const res = await b.eval(`(async () => {
+      const sz = 16 * 1024 * 1024;
+      const b = new Uint8Array(sz);
+      b[0] = 0x66; b[1] = 0x4c; b[2] = 0x61; b[3] = 0x43;
+      const blobUrl = await makeBlobUrlViaOffscreen('test-src', b, 'audio/flac');
+      try {
+        const r = await downloadAndTag({ url: blobUrl, codec: 'flac', filename: 'Lossless - Трек.flac' });
+        return { via: r.debug?.via, size: r.size };
+      } finally {
+        revokeBlobUrl('test-src');
+      }
+    })()`);
+    assertEqual(res.via, 'offscreen-blob', 'способ скачивания');
+    assertEqual(res.size, 16 * 1024 * 1024, 'размер файла');
+    assertEqual(await b.waitForFiles(1), ['Lossless - Трек.flac'], 'файлы');
+    const diskSize = fs.statSync(path.join(b.downloads, 'Lossless - Трек.flac')).size;
+    assertEqual(diskSize, 16 * 1024 * 1024, 'размер на диске');
+    // Проверяем, что blob: URL отозван после завершения загрузки
+    await sleep(500);
+    const left = await b.eval(`chrome.runtime.sendMessage({ target: 'offscreen', action: 'getBlobCount' }).then((r) => r.count)`);
+    assertEqual(left, 0, 'оставшиеся blob URL в offscreen');
+  },
+
   async 'почти пустой ответ сервера — ошибка, а не битый файл'(b) {
     const msg = await b.eval(`downloadAndTag({ url: 'data:audio/mpeg;base64,AAAA', codec: 'mp3', filename: 'x.mp3' }).then(() => 'сохранилось', (e) => e.message)`);
     if (!msg.includes('пустым')) throw new Error('ожидалась ошибка про пустой файл, получено: ' + msg);
